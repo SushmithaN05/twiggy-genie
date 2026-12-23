@@ -182,6 +182,7 @@ class Confirmation(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     cart_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    allergens_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     total_amount: Mapped[int] = mapped_column(Integer, nullable=False)
     delivery_address: Mapped[str] = mapped_column(Text, nullable=False)
     requires_second_confirm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

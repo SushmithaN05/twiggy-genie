@@ -1,4 +1,7 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m 'not neon'"
+markers = [
+    "neon: integration tests that run against the live Neon Postgres DATABASE_URL",
+]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -43,7 +43,33 @@ def get_session_factory(engine: Engine | None = None) -> sessionmaker[Session]:
 
 
 def init_db(engine: Engine) -> None:
-    """Create all tables if they do not already exist."""
+    """Create all tables if they do not already exist and apply lightweight migrations."""
     from app import models  # noqa: F401 - ensures metadata is populated
 
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
+
+
+def ensure_schema_migrations(engine: Engine) -> None:
+    """Idempotently add columns introduced after Phase 1 on existing databases."""
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE confirmations "
+                    "ADD COLUMN IF NOT EXISTS allergens_hash VARCHAR(64) NOT NULL DEFAULT ''"
+                )
+            )
+    elif engine.dialect.name == "sqlite":
+        with engine.begin() as conn:
+            cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(confirmations)")).all()
+            }
+            if cols and "allergens_hash" not in cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE confirmations "
+                        "ADD COLUMN allergens_hash VARCHAR(64) NOT NULL DEFAULT ''"
+                    )
+                )

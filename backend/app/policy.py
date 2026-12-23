@@ -265,6 +265,13 @@ def compute_cart_hash(items: Sequence[tuple[str, int, int]]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def compute_allergens_hash(allergens: Iterable[str] | None) -> str:
+    """Deterministic SHA-256 hash of normalized sorted user allergens."""
+    canonical = sorted(normalize_allergens(allergens))
+    payload = json.dumps(canonical, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def derive_order_status(
     placed_at: datetime,
     cancelled_at: datetime | None = None,

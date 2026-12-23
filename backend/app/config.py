@@ -55,6 +55,17 @@ class Settings:
     database_url: str
     enforce_open_hours: bool
     data_dir: Path
+    mcp_issuer_url: str
+    mcp_resource_url: str
+    mcp_allowed_hosts: list[str]
+    mcp_allowed_origins: list[str]
+    mcp_allow_all_hosts: bool
+
+
+def _parse_csv(value: str | None, default: list[str]) -> list[str]:
+    if not value or not value.strip():
+        return default
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 def get_settings() -> Settings:
@@ -62,4 +73,15 @@ def get_settings() -> Settings:
         database_url=normalize_database_url(os.getenv("DATABASE_URL")),
         enforce_open_hours=_parse_bool(os.getenv("ENFORCE_OPEN_HOURS"), default=False),
         data_dir=DATA_DIR,
+        mcp_issuer_url=os.getenv("MCP_ISSUER_URL", "http://127.0.0.1:8000").strip(),
+        mcp_resource_url=os.getenv("MCP_RESOURCE_URL", "http://127.0.0.1:8000/mcp").strip(),
+        mcp_allowed_hosts=_parse_csv(
+            os.getenv("MCP_ALLOWED_HOSTS"),
+            ["127.0.0.1:*", "localhost:*", "[::1]:*", "testserver"],
+        ),
+        mcp_allowed_origins=_parse_csv(
+            os.getenv("MCP_ALLOWED_ORIGINS"),
+            ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+        ),
+        mcp_allow_all_hosts=_parse_bool(os.getenv("MCP_ALLOW_ALL_HOSTS"), default=False),
     )
