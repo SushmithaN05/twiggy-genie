@@ -386,6 +386,7 @@ def create_app(
                 user,
                 budget=req.budget,
                 confirm_over_budget=req.confirm_over_budget,
+                refresh_user=False,
             )
         )
 
@@ -403,6 +404,7 @@ def create_app(
                 second_confirmation=body.second_confirmation,
                 budget=body.budget,
                 confirm_over_budget=body.confirm_over_budget,
+                refresh_user=False,
             )
         )
 

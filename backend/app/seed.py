@@ -124,6 +124,9 @@ def seed_database(session: Session, data_dir: Path = DATA_DIR) -> tuple[int, int
     )
 
     session.commit()
+    from app.eta import clear_city_centroid_cache
+
+    clear_city_centroid_cache()
     return len(restaurant_rows), len(dish_rows)
 
 

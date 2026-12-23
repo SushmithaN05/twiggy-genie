@@ -8,10 +8,15 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, load_only, selectinload
 
 from app.categories import matches_category
-from app.eta import compute_city_centroids, estimate_eta_minutes
+from app.eta import (
+    compute_city_centroids,
+    estimate_eta_minutes,
+    get_cached_city_centroid,
+    get_cached_city_centroids,
+)
 from app.models import Dish, Restaurant
 from app.policy import (
     can_accept_orders,
@@ -119,17 +124,33 @@ def search_restaurants(
     now: datetime | None = None,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """Search restaurants and matching dishes safely (no `description` returned)."""
-    stmt = select(Restaurant).options(selectinload(Restaurant.dishes))
+    """Search restaurants and matching dishes safely (no `description` fetched or returned)."""
+    stmt = select(Restaurant).options(
+        load_only(
+            Restaurant.id,
+            Restaurant.name,
+            Restaurant.city,
+            Restaurant.cuisine,
+            Restaurant.lat,
+            Restaurant.lng,
+            Restaurant.rating,
+            Restaurant.open_hours,
+            Restaurant.is_open,
+            Restaurant.price_band,
+        ),
+        selectinload(Restaurant.dishes),
+    )
     if city:
         stmt = stmt.where(Restaurant.city.ilike(city.strip()))
     if cuisine:
         stmt = stmt.where(Restaurant.cuisine.ilike(cuisine.strip()))
     if min_rating is not None:
         stmt = stmt.where(Restaurant.rating >= min_rating)
+    if not include_closed:
+        stmt = stmt.where(Restaurant.is_open.is_(True))
 
     restaurants = session.scalars(stmt).all()
-    centroids = _get_city_centroids(session)
+    centroids = get_cached_city_centroids(session, (r.city for r in restaurants)) if restaurants else {}
 
     q_lower = query.strip().lower() if query else None
     results: list[dict[str, Any]] = []
@@ -234,14 +255,16 @@ def search_dishes(
     limit: int = 20,
 ) -> dict[str, Any]:
     """Search dishes directly across restaurants with safety and ETA filters."""
-    stmt = select(Dish).join(Restaurant).options(selectinload(Dish.restaurant))
+    stmt = select(Dish).join(Restaurant).options(joinedload(Dish.restaurant))
     if city:
         stmt = stmt.where(Restaurant.city.ilike(city.strip()))
     if cuisine:
         stmt = stmt.where(Restaurant.cuisine.ilike(cuisine.strip()))
+    if not include_closed:
+        stmt = stmt.where(Restaurant.is_open.is_(True))
 
     dishes = session.scalars(stmt).all()
-    centroids = _get_city_centroids(session)
+    centroids = get_cached_city_centroids(session, (d.restaurant.city for d in dishes)) if dishes else {}
 
     results: list[dict[str, Any]] = []
     for d in dishes:
@@ -304,14 +327,27 @@ def get_safe_menu(
     stmt = (
         select(Restaurant)
         .where(Restaurant.id == restaurant_id.strip().upper())
-        .options(selectinload(Restaurant.dishes))
+        .options(
+            load_only(
+                Restaurant.id,
+                Restaurant.name,
+                Restaurant.city,
+                Restaurant.cuisine,
+                Restaurant.lat,
+                Restaurant.lng,
+                Restaurant.rating,
+                Restaurant.open_hours,
+                Restaurant.is_open,
+                Restaurant.price_band,
+            ),
+            selectinload(Restaurant.dishes),
+        )
     )
     restaurant = session.scalar(stmt)
     if restaurant is None:
         return None
 
-    centroids = _get_city_centroids(session)
-    user_lat, user_lng = centroids[restaurant.city]
+    user_lat, user_lng = get_cached_city_centroid(session, restaurant.city)
     accepting, closed_reason = can_accept_orders(
         is_open=restaurant.is_open,
         open_hours=restaurant.open_hours,

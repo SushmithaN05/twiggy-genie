@@ -42,6 +42,76 @@ def compute_city_centroids(
     return centroids
 
 
+_CITY_CENTROID_CACHE: dict[tuple[str, str], tuple[float, float]] = {}
+
+
+def clear_city_centroid_cache() -> None:
+    """Clear cached city centroids (called after re-seeding)."""
+    _CITY_CENTROID_CACHE.clear()
+
+
+def get_cached_city_centroid(session, city: str) -> tuple[float, float]:
+    """Return average (lat, lng) for a city, cached per database URL."""
+    from sqlalchemy import func, select
+
+    from app.models import Restaurant
+
+    bind = session.get_bind()
+    db_key = str(bind.url)
+    cache_key = (db_key, city)
+    # Do not cache anonymous in-memory SQLite databases across tests.
+    use_cache = db_key != "sqlite:///:memory:"
+    if use_cache and cache_key in _CITY_CENTROID_CACHE:
+        return _CITY_CENTROID_CACHE[cache_key]
+
+    avg_lat, avg_lng = session.execute(
+        select(func.avg(Restaurant.lat), func.avg(Restaurant.lng)).where(
+            Restaurant.city == city
+        )
+    ).one()
+    if avg_lat is None or avg_lng is None:
+        return (0.0, 0.0)
+    coords = (float(avg_lat), float(avg_lng))
+    if use_cache:
+        _CITY_CENTROID_CACHE[cache_key] = coords
+    return coords
+
+
+def get_cached_city_centroids(session, cities: Iterable[str]) -> dict[str, tuple[float, float]]:
+    """Fetch centroids for multiple cities, hitting the DB only for uncached cities."""
+    from sqlalchemy import func, select
+
+    from app.models import Restaurant
+
+    bind = session.get_bind()
+    db_key = str(bind.url)
+    use_cache = db_key != "sqlite:///:memory:"
+    unique_cities = sorted(set(cities))
+    result: dict[str, tuple[float, float]] = {}
+    missing: list[str] = []
+
+    for city in unique_cities:
+        key = (db_key, city)
+        if use_cache and key in _CITY_CENTROID_CACHE:
+            result[city] = _CITY_CENTROID_CACHE[key]
+        else:
+            missing.append(city)
+
+    if missing:
+        rows = session.execute(
+            select(Restaurant.city, func.avg(Restaurant.lat), func.avg(Restaurant.lng))
+            .where(Restaurant.city.in_(missing))
+            .group_by(Restaurant.city)
+        ).all()
+        for city, avg_lat, avg_lng in rows:
+            coords = (float(avg_lat), float(avg_lng))
+            result[city] = coords
+            if use_cache:
+                _CITY_CENTROID_CACHE[(db_key, city)] = coords
+
+    return result
+
+
 def estimate_travel_minutes(
     distance_km: float,
     speed_kmh: float = AVG_DELIVERY_SPEED_KMH,

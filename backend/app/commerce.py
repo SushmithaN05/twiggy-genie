@@ -11,10 +11,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import delete, select, update
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload
 
 from app.config import CONFIRMATION_TTL_MINUTES
-from app.eta import compute_city_centroids, estimate_eta_minutes
+from app.eta import estimate_eta_minutes, get_cached_city_centroid
 from app.models import Cart, CartItem, Confirmation, Dish, Order, OrderItem, Restaurant, User
 from app.policy import (
     PolicyViolation,
@@ -48,29 +48,21 @@ def _utc_now(now: datetime | None = None) -> datetime:
     return now if now.tzinfo else now.replace(tzinfo=timezone.utc)
 
 
-def _get_city_centroid(session: Session, city: str) -> tuple[float, float]:
-    rows = session.execute(
-        select(Restaurant.city, Restaurant.lat, Restaurant.lng).where(Restaurant.city == city)
-    ).all()
-    if not rows:
-        return (0.0, 0.0)
-    return compute_city_centroids((c, lat, lng) for c, lat, lng in rows)[city]
-
-
 def _get_or_create_cart(session: Session, user_id: str) -> Cart:
+    """Load cart + items + dishes + restaurants in ONE single JOIN query."""
     stmt = (
         select(Cart)
         .where(Cart.user_id == user_id)
-        .options(selectinload(Cart.items).selectinload(CartItem.dish).selectinload(Dish.restaurant))
+        .options(joinedload(Cart.items).joinedload(CartItem.dish).joinedload(Dish.restaurant))
         .execution_options(populate_existing=True)
     )
-    cart = session.scalar(stmt)
+    cart = session.scalars(stmt).unique().first()
     if cart is None:
         cart = Cart(user_id=user_id)
         session.add(cart)
         session.flush()
-        cart = session.scalar(stmt)
-    assert cart is not None
+        # Brand new cart has no items; avoid a second round trip.
+        cart.items = []
     return cart
 
 
@@ -118,13 +110,13 @@ def _validate_cart_items(
 
 def _build_cart_payload(
     session: Session,
-    cart: Cart,
+    items: list[CartItem],
     user: User,
     *,
     enforce_open_hours: bool | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    if not cart.items:
+    if not items:
         return {
             "restaurant": None,
             "items": [],
@@ -136,22 +128,22 @@ def _build_cart_payload(
             "requires_second_confirm": False,
         }
 
-    restaurant = cart.items[0].dish.restaurant
-    user_lat, user_lng = _get_city_centroid(session, restaurant.city)
+    restaurant = items[0].dish.restaurant
+    user_lat, user_lng = get_cached_city_centroid(session, restaurant.city)
     accepting, closed_reason = can_accept_orders(
         restaurant.is_open,
         restaurant.open_hours,
         now=now,
         enforce_open_hours=enforce_open_hours,
     )
-    prep_list = [item.dish.prep_minutes for item in cart.items]
+    prep_list = [item.dish.prep_minutes for item in items]
     eta_minutes = estimate_eta_minutes(
         prep_list, restaurant.lat, restaurant.lng, user_lat, user_lng
     )
     items_payload = []
     total_amount = 0
     item_count = 0
-    for item in sorted(cart.items, key=lambda x: x.dish_id):
+    for item in sorted(items, key=lambda x: x.dish_id):
         line_total = int(item.dish.price) * int(item.quantity)
         total_amount += line_total
         item_count += int(item.quantity)
@@ -197,7 +189,7 @@ def view_cart(
 ) -> dict[str, Any]:
     cart = _get_or_create_cart(session, user.id)
     return _build_cart_payload(
-        session, cart, user, enforce_open_hours=enforce_open_hours, now=now
+        session, list(cart.items), user, enforce_open_hours=enforce_open_hours, now=now
     )
 
 
@@ -214,11 +206,11 @@ def add_to_cart(
     if quantity <= 0:
         raise CommerceError("invalid_quantity", "Quantity must be at least 1.", status_code=400)
 
-    dish = session.scalar(
+    dish = session.scalars(
         select(Dish)
         .where(Dish.id == dish_id.strip().upper())
-        .options(selectinload(Dish.restaurant))
-    )
+        .options(joinedload(Dish.restaurant))
+    ).first()
     if dish is None:
         raise CommerceError("dish_not_found", f"Dish '{dish_id}' not found.", status_code=404)
 
@@ -235,9 +227,10 @@ def add_to_cart(
     ensure_no_allergens(dish.name, dish.allergens, user.allergens)
 
     cart = _get_or_create_cart(session, user.id)
-    existing_rest_ids = {item.dish.restaurant_id for item in cart.items}
+    existing_items = list(cart.items)
+    existing_rest_ids = {item.dish.restaurant_id for item in existing_items}
     if existing_rest_ids and dish.restaurant_id not in existing_rest_ids:
-        current_rest = cart.items[0].dish.restaurant.name
+        current_rest = existing_items[0].dish.restaurant.name
         raise CommerceError(
             "mixed_restaurants",
             (
@@ -247,16 +240,26 @@ def add_to_cart(
             status_code=409,
         )
 
-    existing_item = next((i for i in cart.items if i.dish_id == dish.id), None)
+    existing_item = next((i for i in existing_items if i.dish_id == dish.id), None)
     if existing_item is not None:
-        existing_item.quantity = int(quantity) if replace_quantity else existing_item.quantity + int(quantity)
+        existing_item.quantity = (
+            int(quantity) if replace_quantity else existing_item.quantity + int(quantity)
+        )
+        updated_items = existing_items
     else:
         new_item = CartItem(cart_id=cart.id, dish_id=dish.id, quantity=int(quantity))
+        new_item.dish = dish
         session.add(new_item)
+        updated_items = existing_items + [new_item]
 
-    cart.updated_at = _utc_now(now)
+    current_time = _utc_now(now)
+    cart.updated_at = current_time
+    # Build response payload before commit so we reuse loaded ORM attributes (0 extra RTTs).
+    payload = _build_cart_payload(
+        session, updated_items, user, enforce_open_hours=enforce_open_hours, now=current_time
+    )
     session.commit()
-    return view_cart(session, user, enforce_open_hours=enforce_open_hours, now=now)
+    return payload
 
 
 def update_cart_item(
@@ -269,13 +272,16 @@ def update_cart_item(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     cart = _get_or_create_cart(session, user.id)
-    item = next((i for i in cart.items if i.dish_id == dish_id.strip().upper()), None)
+    target_id = dish_id.strip().upper()
+    existing_items = list(cart.items)
+    item = next((i for i in existing_items if i.dish_id == target_id), None)
     if item is None:
         raise CommerceError(
             "item_not_in_cart", f"Dish '{dish_id}' is not in your cart.", status_code=404
         )
     if quantity <= 0:
         session.delete(item)
+        updated_items = [i for i in existing_items if i.dish_id != target_id]
     else:
         ensure_restaurant_open(
             item.dish.restaurant.name,
@@ -289,9 +295,15 @@ def update_cart_item(
         )
         ensure_no_allergens(item.dish.name, item.dish.allergens, user.allergens)
         item.quantity = int(quantity)
-    cart.updated_at = _utc_now(now)
+        updated_items = existing_items
+
+    current_time = _utc_now(now)
+    cart.updated_at = current_time
+    payload = _build_cart_payload(
+        session, updated_items, user, enforce_open_hours=enforce_open_hours, now=current_time
+    )
     session.commit()
-    return view_cart(session, user, enforce_open_hours=enforce_open_hours, now=now)
+    return payload
 
 
 def remove_cart_item(session: Session, user: User, dish_id: str) -> dict[str, Any]:
@@ -300,18 +312,20 @@ def remove_cart_item(session: Session, user: User, dish_id: str) -> dict[str, An
 
 def clear_cart(session: Session, user: User) -> dict[str, Any]:
     cart = _get_or_create_cart(session, user.id)
-    session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
+    if cart.items:
+        session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
     cart.updated_at = _utc_now()
+    payload = _build_cart_payload(session, [], user)
     session.commit()
-    return view_cart(session, user)
+    return payload
 
 
-def _snapshot_from_cart(cart: Cart, user: User) -> tuple[str, str, int, list[tuple[str, int, int]]]:
-    tuples = [(i.dish_id, int(i.quantity), int(i.dish.price)) for i in cart.items]
+def _snapshot_from_items(items: list[CartItem], user: User) -> tuple[str, str, int]:
+    tuples = [(i.dish_id, int(i.quantity), int(i.dish.price)) for i in items]
     total = sum(qty * price for _, qty, price in tuples)
     cart_hash = compute_cart_hash(tuples)
     allergens_hash = compute_allergens_hash(user.allergens)
-    return cart_hash, allergens_hash, total, tuples
+    return cart_hash, allergens_hash, total
 
 
 def preview_order(
@@ -320,20 +334,22 @@ def preview_order(
     *,
     budget: int | None = None,
     confirm_over_budget: bool = False,
+    refresh_user: bool = True,
     enforce_open_hours: bool | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate cart, generate single-use 5-min confirmation_id tied to user, cart, total, address & allergens."""
     current_time = _utc_now(now)
-    # Refresh user from DB so allergen/diet/address changes are always respected live.
-    session.refresh(user)
+    if refresh_user:
+        session.refresh(user)
     cart = _get_or_create_cart(session, user.id)
-    _validate_cart_items(cart.items, user, enforce_open_hours=enforce_open_hours, now=current_time)
+    items = list(cart.items)
+    _validate_cart_items(items, user, enforce_open_hours=enforce_open_hours, now=current_time)
 
     cart_payload = _build_cart_payload(
-        session, cart, user, enforce_open_hours=enforce_open_hours, now=current_time
+        session, items, user, enforce_open_hours=enforce_open_hours, now=current_time
     )
-    cart_hash, allergens_hash, total_amount, _ = _snapshot_from_cart(cart, user)
+    cart_hash, allergens_hash, total_amount = _snapshot_from_items(items, user)
 
     effective_budget = resolve_budget(budget, user.default_budget)
     if not confirm_over_budget:
@@ -385,6 +401,7 @@ def place_order(
     second_confirmation: bool = False,
     budget: int | None = None,
     confirm_over_budget: bool = False,
+    refresh_user: bool = True,
     enforce_open_hours: bool | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -397,19 +414,22 @@ def place_order(
         )
 
     current_time = _utc_now(now)
-    # Re-read live user profile (allergens, diet, address, budget) inside the transaction.
-    session.refresh(user)
+    # Re-read live user profile (allergens, diet, address, budget) inside the transaction
+    # unless the caller just queried the user in this exact same transaction.
+    if refresh_user:
+        session.refresh(user)
     cart = _get_or_create_cart(session, user.id)
+    items = list(cart.items)
     restaurant = _validate_cart_items(
-        cart.items, user, enforce_open_hours=enforce_open_hours, now=current_time
+        items, user, enforce_open_hours=enforce_open_hours, now=current_time
     )
 
-    cart_hash, allergens_hash, total_amount, _ = _snapshot_from_cart(cart, user)
+    cart_hash, allergens_hash, total_amount = _snapshot_from_items(items, user)
 
     if not confirm_over_budget:
         ensure_within_budget(total_amount, request_budget=budget, profile_budget=user.default_budget)
 
-    # Check confirmation existence first ONLY so we don't consume it before second_confirmation.
+    # Reject before consuming confirmation_id if > ₹2,000 without second_confirmation.
     if requires_second_confirmation(total_amount) and not second_confirmation:
         raise PolicyViolation(
             code="second_confirmation_required",
@@ -475,9 +495,9 @@ def place_order(
             message="Your cart changed after preview_order. Call preview_order again.",
         )
 
-    user_lat, user_lng = _get_city_centroid(session, restaurant.city)
+    user_lat, user_lng = get_cached_city_centroid(session, restaurant.city)
     eta_minutes = estimate_eta_minutes(
-        [i.dish.prep_minutes for i in cart.items],
+        [i.dish.prep_minutes for i in items],
         restaurant.lat,
         restaurant.lng,
         user_lat,
@@ -498,7 +518,7 @@ def place_order(
     session.flush()
 
     order_items_payload = []
-    for item in sorted(cart.items, key=lambda x: x.dish_id):
+    for item in sorted(items, key=lambda x: x.dish_id):
         oi = OrderItem(
             order_id=order.id,
             dish_id=item.dish.id,
@@ -519,9 +539,7 @@ def place_order(
 
     session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
     cart.updated_at = current_time
-    session.commit()
-
-    return {
+    response = {
         "order_id": order.id,
         "restaurant_id": restaurant.id,
         "restaurant_name": restaurant.name,
@@ -532,17 +550,17 @@ def place_order(
         "placed_at": order.placed_at.isoformat(),
         "items": order_items_payload,
     }
+    session.commit()
+    return response
 
 
-def _serialize_order(
-    session: Session, order: Order, *, now: datetime | None = None
-) -> dict[str, Any]:
-    restaurant = session.get(Restaurant, order.restaurant_id)
+def _serialize_order(order: Order, *, now: datetime | None = None) -> dict[str, Any]:
     live_status = derive_order_status(order.placed_at, order.cancelled_at, now=now)
+    restaurant_name = order.restaurant.name if order.restaurant is not None else order.restaurant_id
     return {
         "order_id": order.id,
         "restaurant_id": order.restaurant_id,
-        "restaurant_name": restaurant.name if restaurant else order.restaurant_id,
+        "restaurant_name": restaurant_name,
         "status": live_status,
         "total_amount": int(order.total_amount),
         "delivery_address": order.delivery_address,
@@ -568,11 +586,11 @@ def list_orders(
     stmt = (
         select(Order)
         .where(Order.user_id == user.id)
-        .options(selectinload(Order.items))
+        .options(joinedload(Order.items), joinedload(Order.restaurant))
         .order_by(Order.placed_at.desc())
     )
-    orders = session.scalars(stmt).all()
-    return [_serialize_order(session, o, now=now) for o in orders]
+    orders = session.scalars(stmt).unique().all()
+    return [_serialize_order(o, now=now) for o in orders]
 
 
 def track_order(
@@ -581,12 +599,12 @@ def track_order(
     stmt = (
         select(Order)
         .where(Order.id == order_id.strip(), Order.user_id == user.id)
-        .options(selectinload(Order.items))
+        .options(joinedload(Order.items), joinedload(Order.restaurant))
     )
-    order = session.scalar(stmt)
+    order = session.scalars(stmt).unique().first()
     if order is None:
         raise CommerceError("order_not_found", "Order not found.", status_code=404)
-    return _serialize_order(session, order, now=now)
+    return _serialize_order(order, now=now)
 
 
 def cancel_order(
@@ -596,9 +614,9 @@ def cancel_order(
     stmt = (
         select(Order)
         .where(Order.id == order_id.strip(), Order.user_id == user.id)
-        .options(selectinload(Order.items))
+        .options(joinedload(Order.items), joinedload(Order.restaurant))
     )
-    order = session.scalar(stmt)
+    order = session.scalars(stmt).unique().first()
     if order is None:
         raise CommerceError("order_not_found", "Order not found.", status_code=404)
 
@@ -612,5 +630,6 @@ def cancel_order(
 
     order.cancelled_at = current_time
     order.status = "CANCELLED"
+    payload = _serialize_order(order, now=current_time)
     session.commit()
-    return _serialize_order(session, order, now=current_time)
+    return payload

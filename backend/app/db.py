@@ -29,7 +29,17 @@ def create_engine_from_url(database_url: str) -> Engine:
 
         return engine
 
-    return create_engine(database_url, pool_pre_ping=True, future=True)
+    # Avoid pool_pre_ping's extra SELECT 1 round trip on every checkout against
+    # remote Neon Postgres; pool_recycle=240 refreshes connections before Neon's
+    # ~5 minute idle timeout.
+    return create_engine(
+        database_url,
+        pool_pre_ping=False,
+        pool_recycle=240,
+        pool_size=5,
+        max_overflow=10,
+        future=True,
+    )
 
 
 def get_engine() -> Engine:

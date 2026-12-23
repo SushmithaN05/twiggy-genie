@@ -107,18 +107,23 @@ def create_auth_token(session: Session, user_id: str, ttl_days: int = _DEFAULT_T
 
 
 def resolve_user_from_token(session: Session, raw_token: str | None) -> User | None:
+    """Resolve the authenticated User in ONE single JOIN query."""
     if not raw_token or not raw_token.strip():
         return None
-    token_row = session.get(AuthToken, hash_token(raw_token.strip()))
-    if token_row is None:
+    stmt = (
+        select(User, AuthToken.expires_at)
+        .join(AuthToken, AuthToken.user_id == User.id)
+        .where(AuthToken.token_hash == hash_token(raw_token.strip()))
+    )
+    row = session.execute(stmt).first()
+    if row is None:
         return None
-    if token_row.expires_at is not None:
-        exp = token_row.expires_at
-        if exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
+    user, expires_at = row
+    if expires_at is not None:
+        exp = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=timezone.utc)
         if exp <= datetime.now(timezone.utc):
             return None
-    return session.get(User, token_row.user_id)
+    return user
 
 
 def revoke_token(session: Session, raw_token: str) -> bool:

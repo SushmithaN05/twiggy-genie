@@ -45,7 +45,7 @@ SessionFactory = Callable[[], Session]
 
 
 class DatabaseTokenVerifier(TokenVerifier):
-    """Verify opaque bearer tokens against the `auth_tokens` table."""
+    """Verify opaque bearer tokens against the `auth_tokens` table in ONE JOIN query."""
 
     def __init__(self, session_factory: SessionFactory) -> None:
         self._session_factory = session_factory
@@ -55,19 +55,52 @@ class DatabaseTokenVerifier(TokenVerifier):
             user = resolve_user_from_token(session, token)
             if user is None:
                 return None
+            # Request-scoped live snapshot from THIS request's auth check.
+            # Critical writes (place_order, preview_order) still re-read the live
+            # user row inside their DB transaction.
+            snapshot = {
+                "id": user.id,
+                "email": user.email,
+                "full_name": user.full_name,
+                "address": user.address,
+                "city": user.city,
+                "diet": user.diet,
+                "allergens": list(user.allergens or []),
+                "default_budget": int(user.default_budget),
+            }
             return AccessToken(
                 token=token,
                 client_id=user.id,
                 scopes=["mcp:tools"],
                 subject=user.id,
-                claims={"email": user.email, "city": user.city, "diet": user.diet},
+                claims={"email": user.email, "city": user.city, "diet": user.diet, "_user": snapshot},
             )
 
 
-def _get_current_user(session: Session) -> User:
+def _get_verified_user(session: Session | None = None, *, live_from_db: bool = False) -> User:
     access_token = get_access_token()
     if access_token is None or not access_token.subject:
         raise ToolError("Unauthorized: missing or invalid Bearer token.")
+    if live_from_db:
+        assert session is not None
+        user = session.get(User, access_token.subject)
+        if user is None:
+            raise ToolError("Unauthorized: user account not found for token.")
+        return user
+    snap = (access_token.claims or {}).get("_user")
+    if isinstance(snap, dict):
+        return User(
+            id=snap["id"],
+            email=snap["email"],
+            password_hash="",
+            full_name=snap["full_name"],
+            address=snap["address"],
+            city=snap["city"],
+            diet=snap["diet"],
+            allergens=list(snap["allergens"]),
+            default_budget=int(snap["default_budget"]),
+        )
+    assert session is not None
     user = session.get(User, access_token.subject)
     if user is None:
         raise ToolError("Unauthorized: user account not found for token.")
@@ -133,7 +166,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     ) -> SearchRestaurantsOutput:
         with session_factory() as session:
             try:
-                user = _get_current_user(session)
+                user = _get_verified_user(session)
                 res = svc_search_restaurants(
                     session,
                     city=city if city is not None else user.city,
@@ -191,7 +224,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     ) -> MenuOutput:
         with session_factory() as session:
             try:
-                user = _get_current_user(session)
+                user = _get_verified_user(session)
                 menu = get_safe_menu(
                     session,
                     restaurant_id,
@@ -228,7 +261,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     ) -> CartOut:
         with session_factory() as session:
             try:
-                user = _get_current_user(session)
+                user = _get_verified_user(session, live_from_db=True)
                 payload = svc_add_to_cart(
                     session,
                     user,
@@ -248,7 +281,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     def view_cart() -> CartOut:
         with session_factory() as session:
             try:
-                user = _get_current_user(session)
+                user = _get_verified_user(session)
                 payload = svc_view_cart(session, user)
                 return CartOut(**payload)
             except (PolicyViolation, CommerceError) as exc:
@@ -270,12 +303,13 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     ) -> PreviewOrderOut:
         with session_factory() as session:
             try:
-                user = _get_current_user(session)
+                user = _get_verified_user(session, live_from_db=True)
                 payload = svc_preview_order(
                     session,
                     user,
                     budget=budget,
                     confirm_over_budget=confirm_over_budget,
+                    refresh_user=False,
                 )
                 return PreviewOrderOut(**payload)
             except (PolicyViolation, CommerceError) as exc:
@@ -299,7 +333,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     ) -> OrderOut:
         with session_factory() as session:
             try:
-                user = _get_current_user(session)
+                user = _get_verified_user(session, live_from_db=True)
                 payload = svc_place_order(
                     session,
                     user,
@@ -307,6 +341,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
                     second_confirmation=second_confirmation,
                     budget=budget,
                     confirm_over_budget=confirm_over_budget,
+                    refresh_user=False,
                 )
                 return OrderOut(**payload)
             except (PolicyViolation, CommerceError) as exc:
@@ -323,7 +358,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     def track_order(order_id: str) -> OrderOut:
         with session_factory() as session:
             try:
-                user = _get_current_user(session)
+                user = _get_verified_user(session)
                 payload = svc_track_order(session, user, order_id)
                 return OrderOut(**payload)
             except (PolicyViolation, CommerceError) as exc:
@@ -340,7 +375,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     def cancel_order(order_id: str) -> OrderOut:
         with session_factory() as session:
             try:
-                user = _get_current_user(session)
+                user = _get_verified_user(session)
                 payload = svc_cancel_order(session, user, order_id)
                 return OrderOut(**payload)
             except (PolicyViolation, CommerceError) as exc:

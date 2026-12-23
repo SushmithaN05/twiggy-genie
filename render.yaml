@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: twiggy-genie-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    plan: free
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: ENFORCE_OPEN_HOURS
+        value: "false"
+      - key: MCP_ALLOW_ALL_HOSTS
+        value: "true"
+      - key: MCP_ISSUER_URL
+        sync: false
+      - key: MCP_RESOURCE_URL
+        sync: false
