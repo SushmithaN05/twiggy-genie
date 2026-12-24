@@ -1,0 +1,224 @@
+"""Tests for the Genie agent loop and code-enforced 'yes' confirmation gates."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+
+from app.db import create_engine_from_url, get_session_factory, init_db
+from app.genie import is_explicit_yes
+from app.llm import LLMResponse, LLMUsage, ToolCall
+from app.main import create_app
+from app.models import Dish, Order, Restaurant
+from app.seed import seed_database
+
+
+class ScriptedLLM:
+    """Deterministic fake LLM returning scripted tool calls / replies."""
+
+    def __init__(self, script: list[LLMResponse]) -> None:
+        self._script = list(script)
+        self.calls = 0
+
+    async def generate(self, *, system_prompt: str, contents: list[dict], tools: list[dict]) -> LLMResponse:
+        if self.calls >= len(self._script):
+            return LLMResponse(text="Done.", usage=LLMUsage(10, 5, 0.0001))
+        resp = self._script[self.calls]
+        self.calls += 1
+        return resp
+
+
+def _parse_sse(text: str) -> list[dict[str, Any]]:
+    events = []
+    for line in text.splitlines():
+        if line.startswith("data: "):
+            events.append(json.loads(line[len("data: ") :]))
+    return events
+
+
+@pytest.fixture()
+def genie_env(tmp_path: Path):
+    db_file = tmp_path / "genie_test.db"
+    engine = create_engine_from_url(f"sqlite:///{db_file.as_posix()}")
+    init_db(engine)
+    factory = get_session_factory(engine)
+    with factory() as s:
+        seed_database(s)
+    app = create_app(session_factory=factory, auto_init_db=True)
+    with TestClient(app) as client:
+        yield client, app, factory
+    engine.dispose()
+
+
+def _pick_veg_dish(factory, *, min_price: int = 100, max_price: int = 400) -> Dish:
+    with factory() as s:
+        stmt = (
+            select(Dish)
+            .join(Restaurant)
+            .where(
+                Restaurant.is_open.is_(True),
+                Restaurant.city == "Bengaluru",
+                Dish.veg_type == "veg",
+                Dish.price >= min_price,
+                Dish.price <= max_price,
+            )
+            .order_by(Dish.id)
+        )
+        for d in s.scalars(stmt).all():
+            if "peanut" not in (d.allergens or []):
+                return d
+    raise AssertionError("No veg dish found")
+
+
+def test_is_explicit_yes_patterns() -> None:
+    assert is_explicit_yes("yes") is True
+    assert is_explicit_yes("Yes please!") is True
+    assert is_explicit_yes("Confirm") is True
+    assert is_explicit_yes("go ahead") is True
+    assert is_explicit_yes("haan") is True
+    assert is_explicit_yes("no") is False
+    assert is_explicit_yes("yes but make it two") is False
+    assert is_explicit_yes("order paneer dosa") is False
+    assert is_explicit_yes("yes and add brownie") is False
+
+
+def test_code_blocks_place_order_without_yes_and_allows_after_yes(genie_env) -> None:
+    client, app, factory = genie_env
+    dish = _pick_veg_dish(factory, max_price=400)
+    tok = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    # Turn 1: User asks to order. Even if the LLM aggressively tries to call
+    # add_to_cart -> preview_order -> place_order in one turn, CODE must block place_order!
+    app.state.llm_override = ScriptedLLM(
+        [
+            LLMResponse(text="", tool_calls=[ToolCall("add_to_cart", {"dish_id": dish.id, "quantity": 1})]),
+            LLMResponse(text="", tool_calls=[ToolCall("preview_order", {})]),
+            LLMResponse(text="", tool_calls=[ToolCall("place_order", {"confirmation_id": "fake"})]),
+            LLMResponse(text="Here is your preview. Reply yes to confirm."),
+        ]
+    )
+    r1 = client.post("/api/chat/stream", headers=headers, json={"message": "order this dish now"})
+    assert r1.status_code == 200
+    ev1 = _parse_sse(r1.text)
+    blocked = [e for e in ev1 if e["type"] == "tool_result" and e["name"] == "place_order"]
+    assert len(blocked) == 1
+    assert blocked[0]["blocked_by_gate"] is True
+    with factory() as s:
+        assert s.scalar(select(func.count(Order.id))) == 0
+
+    # Turn 2: User replies "yes". Now CODE unlocks place_order with the real confirmation_id!
+    app.state.llm_override = ScriptedLLM(
+        [
+            LLMResponse(text="", tool_calls=[ToolCall("place_order", {"confirmation_id": "ignored"})]),
+            LLMResponse(text="Order placed!"),
+        ]
+    )
+    r2 = client.post("/api/chat/stream", headers=headers, json={"message": "yes"})
+    ev2 = _parse_sse(r2.text)
+    placed = [e for e in ev2 if e["type"] == "tool_result" and e["name"] == "place_order"]
+    assert len(placed) == 1
+    assert placed[0]["blocked_by_gate"] is False
+    assert placed[0]["is_error"] is False
+    with factory() as s:
+        assert s.scalar(select(func.count(Order.id))) == 1
+
+
+def test_above_2000_requires_two_separate_yes_messages(genie_env) -> None:
+    client, app, factory = genie_env
+    dish = _pick_veg_dish(factory, min_price=250, max_price=400)
+    qty = (2100 // dish.price) + 1
+    tok = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 5000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    # Turn 1: add + preview > ₹2,000
+    app.state.llm_override = ScriptedLLM(
+        [
+            LLMResponse(text="", tool_calls=[ToolCall("add_to_cart", {"dish_id": dish.id, "quantity": qty})]),
+            LLMResponse(text="", tool_calls=[ToolCall("preview_order", {})]),
+            LLMResponse(text="Total is over ₹2,000. Please confirm twice."),
+        ]
+    )
+    r1 = client.post("/api/chat/stream", headers=headers, json={"message": "order for the office"})
+    ev1 = _parse_sse(r1.text)
+    cs1 = next(e for e in ev1 if e["type"] == "confirm_state")
+    assert cs1["pending_requires_second"] is True
+    assert cs1["yes_count"] == 0
+
+    # Turn 2: First "yes" -> MUST NOT place order yet, asks for 2nd yes
+    app.state.llm_override = ScriptedLLM(
+        [LLMResponse(text="", tool_calls=[ToolCall("place_order", {"confirmation_id": "x"})])]
+    )
+    r2 = client.post("/api/chat/stream", headers=headers, json={"message": "yes"})
+    ev2 = _parse_sse(r2.text)
+    cs2 = next(e for e in ev2 if e["type"] == "confirm_state")
+    assert cs2["yes_count"] == 1
+    with factory() as s:
+        assert s.scalar(select(func.count(Order.id))) == 0
+
+    # Turn 3: Second "yes" -> CODE unlocks place_order with second_confirmation=True!
+    app.state.llm_override = ScriptedLLM(
+        [
+            LLMResponse(text="", tool_calls=[ToolCall("place_order", {"confirmation_id": "x"})]),
+            LLMResponse(text="Your large order is placed!"),
+        ]
+    )
+    r3 = client.post("/api/chat/stream", headers=headers, json={"message": "yes"})
+    ev3 = _parse_sse(r3.text)
+    placed = [e for e in ev3 if e["type"] == "tool_result" and e["name"] == "place_order"]
+    assert len(placed) == 1
+    assert placed[0]["blocked_by_gate"] is False
+    assert placed[0]["is_error"] is False
+    with factory() as s:
+        assert s.scalar(select(func.count(Order.id))) == 1
+
+
+def test_cart_edit_invalidates_pending_yes(genie_env) -> None:
+    client, app, factory = genie_env
+    dish = _pick_veg_dish(factory, max_price=300)
+    tok = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    app.state.llm_override = ScriptedLLM(
+        [
+            LLMResponse(text="", tool_calls=[ToolCall("add_to_cart", {"dish_id": dish.id, "quantity": 1})]),
+            LLMResponse(text="", tool_calls=[ToolCall("preview_order", {})]),
+            LLMResponse(text="Preview ready."),
+        ]
+    )
+    client.post("/api/chat/stream", headers=headers, json={"message": "add one"})
+
+    # User says "make it two" -> cart updated, pending confirmation cleared!
+    app.state.llm_override = ScriptedLLM(
+        [
+            LLMResponse(
+                text="",
+                tool_calls=[ToolCall("add_to_cart", {"dish_id": dish.id, "quantity": 2, "replace_quantity": True})],
+            ),
+            LLMResponse(text="Updated to 2. Ready to preview again?"),
+        ]
+    )
+    r_edit = client.post("/api/chat/stream", headers=headers, json={"message": "make it two"})
+    ev_edit = _parse_sse(r_edit.text)
+    cs = next(e for e in ev_edit if e["type"] == "confirm_state")
+    assert cs["pending_confirmation_id"] is None
+
+    # History & reset endpoints work
+    hist = client.get("/api/chat/history", headers=headers).json()
+    assert len(hist["messages"]) == 4
+    assert client.post("/api/chat/reset", headers=headers).json()["reset"] is True
+    assert client.get("/api/chat/history", headers=headers).json()["messages"] == []

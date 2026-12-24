@@ -248,3 +248,20 @@ class OrderItem(Base):
         CheckConstraint("unit_price > 0", name="ck_order_items_price_pos"),
         CheckConstraint("quantity > 0", name="ck_order_items_qty_pos"),
     )
+
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    # List of {"role": "user"|"assistant", "content": str, "tool_calls": list[dict]}
+    messages: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
+    pending_confirmation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pending_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pending_requires_second: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    yes_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )

@@ -60,6 +60,11 @@ class Settings:
     mcp_allowed_hosts: list[str]
     mcp_allowed_origins: list[str]
     mcp_allow_all_hosts: bool
+    llm_provider: str
+    gemini_api_key: str
+    gemini_model: str
+    groq_api_key: str
+    groq_model: str
 
 
 def _parse_csv(value: str | None, default: list[str]) -> list[str]:
@@ -84,4 +89,9 @@ def get_settings() -> Settings:
             ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
         ),
         mcp_allow_all_hosts=_parse_bool(os.getenv("MCP_ALLOW_ALL_HOSTS"), default=False),
+        llm_provider=os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
+        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
+        groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
+        groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
     )

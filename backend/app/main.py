@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.auth import (
@@ -34,6 +36,13 @@ from app.commerce import (
     view_cart,
 )
 from app.db import get_engine, get_session_factory, init_db
+from app.genie import (
+    MCPHttpClient,
+    get_chat_state,
+    reset_chat_session,
+    run_genie_turn_stream,
+)
+from app.llm import LLMAdapter, LLMError
 from app.mcp_server import build_mcp_asgi_app, create_mcp_server
 from app.models import User
 from app.policy import PolicyViolation
@@ -56,6 +65,11 @@ from app.schemas import (
     UserProfile,
 )
 from app.search import get_safe_menu, search_dishes, search_restaurants
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    reset: bool = False
 
 
 def _extract_bearer_token(authorization: str | None) -> str:
@@ -430,6 +444,60 @@ def create_app(
         session: Session = Depends(get_db),
     ) -> OrderOut:
         return OrderOut(**cancel_order(session, user, order_id))
+
+    # --- Genie Chat Agent (SSE streaming, uses the exact /mcp endpoint) ---
+
+    @app.get("/api/chat/history")
+    def api_chat_history(
+        user: User = Depends(get_current_user),
+        session: Session = Depends(get_db),
+    ) -> dict:
+        return get_chat_state(session, user.id)
+
+    @app.post("/api/chat/reset")
+    def api_chat_reset(
+        user: User = Depends(get_current_user),
+        session: Session = Depends(get_db),
+    ) -> dict[str, bool]:
+        reset_chat_session(session, user.id)
+        return {"reset": True}
+
+    @app.post("/api/chat/stream")
+    async def api_chat_stream(
+        body: ChatRequest,
+        authorization: str | None = Header(default=None),
+        user: User = Depends(get_current_user),
+        session: Session = Depends(get_db),
+    ) -> StreamingResponse:
+        token = _extract_bearer_token(authorization)
+        if body.reset:
+            reset_chat_session(session, user.id)
+
+        user_id = user.id
+        mcp_client = MCPHttpClient(token, asgi_app=app)
+        llm_adapter: LLMAdapter | None = getattr(app.state, "llm_override", None)
+
+        async def _event_gen() -> AsyncIterator[str]:
+            try:
+                async for event in run_genie_turn_stream(
+                    session_factory=session_factory,
+                    user_id=user_id,
+                    bearer_token=token,
+                    user_message=body.message,
+                    mcp_client=mcp_client,
+                    llm=llm_adapter,
+                ):
+                    yield f"data: {json.dumps(event)}\n\n"
+            except LLMError as exc:
+                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+            except Exception as exc:
+                yield f"data: {json.dumps({'type': 'error', 'message': f'Unexpected error: {exc}'})}\n\n"
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # Mount stateless MCP Streamable HTTP app at root so `/mcp` works directly (no 307 redirect).
     app.mount("/", mcp_app)
