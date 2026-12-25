@@ -122,3 +122,11 @@ This creates a fresh isolated user and returns `{"token": "..."}`, usable as the
 - **`spice_level`** spans `0` to `5` (database check constraint enforces `0 <= spice_level <= 5`).
 - **Dish variants** such as `(Large)` and `(Combo)` are parsed into `base_name` and `variant`.
 - **Meal categories** (`dessert`, `light`, `lunch`, `dinner`, `snack`) are inferred from dish base name, variant, and restaurant cuisine because the dataset has no category field.
+
+## Web App Visual Assets
+
+All images and graphics in `web/public/images/` and `web/src/components/GenieLogo.tsx` are original project assets (no Swiggy or third-party brand assets, no external hotlinks):
+
+- `GenieLogo.tsx`: Original inline SVG logo created for Twiggy Genie.
+- `hero-indian-food.jpg`, `welcome-genie.jpg`, `cuisine-chinese.jpg`, `cuisine-north-indian.jpg`, `cuisine-seafood.jpg`, `cuisine-south-indian.jpg`: Original AI-generated artwork created specifically for this project (free of text, logos, and watermarks).
+- `cuisine-biryani.svg`, `cuisine-desserts.svg`, `cuisine-healthy.svg`, `cuisine-street-food.svg`: Original flat-editorial SVG cuisine illustrations authored directly in this repository.

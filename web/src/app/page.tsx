@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { GenieLogo } from "@/components/GenieLogo";
+import { MarkdownText } from "@/components/MarkdownText";
 import {
   type Cart,
   type ChatMessage,
@@ -19,11 +21,23 @@ import {
   streamChat,
   updateProfile,
 } from "@/lib/api";
+import {
+  extractRestaurantsFromToolCalls,
+  getCuisineImage,
+  getToolLabel,
+} from "@/lib/cuisine";
 
 const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
 const DIETS = ["veg", "jain", "eggetarian", "nonveg"] as const;
 const ALLERGEN_OPTIONS = ["peanut", "dairy", "gluten", "soy", "egg", "shellfish", "tree_nut"];
 const TOKEN_KEY = "twiggy_genie_token";
+
+const EXAMPLE_PROMPTS = [
+  { tag: "Quick & Spicy", text: "Order something spicy under ₹300 that arrives in 30 minutes" },
+  { tag: "Light Meal", text: "Suggest a light lunch under ₹400" },
+  { tag: "Sweet Craving", text: "Show me desserts under ₹200" },
+  { tag: "Explore", text: "What are the highest rated spots near me?" },
+];
 
 const EMPTY_CONFIRM: ConfirmState = {
   pending_confirmation_id: null,
@@ -39,23 +53,23 @@ function ToolCallCards({ calls }: { calls: ToolCallLog[] }) {
       {calls.map((tc, idx) => (
         <details key={`${tc.name}-${idx}`} className="tool-card">
           <summary>
-            <span>{tc.name}</span>
+            <span>{getToolLabel(tc.name)}</span>
             {tc.blocked_by_gate ? (
-              <span className="tool-badge badge-gate">blocked by gate</span>
+              <span className="tool-badge badge-gate">Needs confirmation</span>
             ) : tc.is_error ? (
-              <span className="tool-badge badge-err">error</span>
+              <span className="tool-badge badge-err">Error</span>
             ) : (
-              <span className="tool-badge badge-ok">ok</span>
+              <span className="tool-badge badge-ok">Done</span>
             )}
             {tc.latency_ms !== undefined && (
-              <span style={{ marginLeft: "auto", color: "#6b7280", fontWeight: 400 }}>
+              <span style={{ marginLeft: "auto", color: "#6e5a7c", fontWeight: 400, fontSize: 11 }}>
                 {tc.latency_ms} ms
               </span>
             )}
           </summary>
           <pre>
             {JSON.stringify(
-              { args: tc.arguments, result: tc.result ?? "(running...)" },
+              { tool: tc.name, args: tc.arguments, result: tc.result ?? "(running...)" },
               null,
               2
             )}
@@ -76,6 +90,7 @@ export default function HomePage() {
   const [sending, setSending] = useState(false);
   const [loadingSession, setLoadingSession] = useState(true);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [mobileView, setMobileView] = useState<"chat" | "cart">("chat");
 
   // Auth form state
   const [authTab, setAuthTab] = useState<"login" | "signup">("login");
@@ -233,6 +248,7 @@ export default function HomePage() {
     setChatError(null);
     setInput("");
     setSending(true);
+    setMobileView("chat");
 
     setMessages((prev) => [
       ...prev,
@@ -311,147 +327,179 @@ export default function HomePage() {
 
   if (loadingSession) {
     return (
-      <div className="auth-wrap">
-        <p style={{ color: "#6b7280" }}>Loading Twiggy Genie...</p>
+      <div className="auth-page">
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12 }}>
+          <GenieLogo size={48} />
+          <div className="typing-indicator">
+            <span className="typing-dot" />
+            <span className="typing-dot" />
+            <span className="typing-dot" />
+            <span>Summoning your food genie...</span>
+          </div>
+        </div>
       </div>
     );
   }
 
   if (!token || !user) {
     return (
-      <div className="auth-wrap">
-        <div className="auth-card">
-          <div className="brand">Twiggy Genie</div>
-          <p className="auth-sub">Order food safely through MCP with your personal diet & allergen guardrails.</p>
-
-          <div className="tabs">
-            <button
-              type="button"
-              className={`tab-btn ${authTab === "login" ? "active" : ""}`}
-              onClick={() => {
-                setAuthTab("login");
-                setAuthError(null);
-              }}
-            >
-              Log in
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${authTab === "signup" ? "active" : ""}`}
-              onClick={() => {
-                setAuthTab("signup");
-                setAuthError(null);
-              }}
-            >
-              Sign up
-            </button>
+      <div className="auth-page">
+        <div className="auth-shell">
+          <div className="auth-hero">
+            <img
+              src="/images/hero-indian-food.jpg"
+              alt="Fresh Indian feast with biryani, masala dosa, paneer butter masala, and desserts"
+            />
+            <div className="auth-hero-overlay">
+              <div className="auth-hero-pill">Allergen-Safe AI Ordering</div>
+              <h1 className="auth-hero-title">
+                Wish for a meal. Your genie handles the rest.
+              </h1>
+              <p className="auth-hero-sub">
+                Cravings granted in seconds — diet rules, allergen checks, budgets,
+                and explicit order confirmation enforced in backend code.
+              </p>
+            </div>
           </div>
 
-          {authError && <div className="error-box">{authError}</div>}
+          <div className="auth-form-pane">
+            <div className="brand-row">
+              <GenieLogo size={36} />
+              <div className="brand-text">
+                Twiggy <span>Genie</span>
+              </div>
+            </div>
+            <p className="auth-sub">Sign in to chat with Genie and track your live cart.</p>
 
-          <form onSubmit={handleAuthSubmit}>
-            {authTab === "signup" && (
+            <div className="tabs">
+              <button
+                type="button"
+                className={`tab-btn ${authTab === "login" ? "active" : ""}`}
+                onClick={() => {
+                  setAuthTab("login");
+                  setAuthError(null);
+                }}
+              >
+                Log in
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${authTab === "signup" ? "active" : ""}`}
+                onClick={() => {
+                  setAuthTab("signup");
+                  setAuthError(null);
+                }}
+              >
+                Sign up
+              </button>
+            </div>
+
+            {authError && <div className="error-box">{authError}</div>}
+
+            <form onSubmit={handleAuthSubmit}>
+              {authTab === "signup" && (
+                <div className="field">
+                  <label>Name</label>
+                  <input
+                    value={authName}
+                    onChange={(e) => setAuthName(e.target.value)}
+                    placeholder="Your name"
+                  />
+                </div>
+              )}
               <div className="field">
-                <label>Name</label>
+                <label>Email</label>
                 <input
-                  value={authName}
-                  onChange={(e) => setAuthName(e.target.value)}
-                  placeholder="Your name"
+                  type="email"
+                  required
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="you@example.com"
                 />
               </div>
-            )}
-            <div className="field">
-              <label>Email</label>
-              <input
-                type="email"
-                required
-                value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
-                placeholder="you@example.com"
-              />
-            </div>
-            <div className="field">
-              <label>Password</label>
-              <input
-                type="password"
-                required
-                minLength={6}
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                placeholder="At least 6 characters"
-              />
-            </div>
+              <div className="field">
+                <label>Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder="At least 6 characters"
+                />
+              </div>
 
-            {authTab === "signup" && (
-              <>
-                <div className="field">
-                  <label>Delivery Address</label>
-                  <input
-                    required
-                    value={authAddress}
-                    onChange={(e) => setAuthAddress(e.target.value)}
-                  />
-                </div>
-                <div className="row-2">
+              {authTab === "signup" && (
+                <>
                   <div className="field">
-                    <label>City</label>
-                    <select value={authCity} onChange={(e) => setAuthCity(e.target.value)}>
-                      {CITIES.map((c) => (
-                        <option key={c} value={c}>{c}</option>
-                      ))}
-                    </select>
+                    <label>Delivery Address</label>
+                    <input
+                      required
+                      value={authAddress}
+                      onChange={(e) => setAuthAddress(e.target.value)}
+                    />
+                  </div>
+                  <div className="row-2">
+                    <div className="field">
+                      <label>City</label>
+                      <select value={authCity} onChange={(e) => setAuthCity(e.target.value)}>
+                        {CITIES.map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Diet</label>
+                      <select value={authDiet} onChange={(e) => setAuthDiet(e.target.value)}>
+                        {DIETS.map((d) => (
+                          <option key={d} value={d}>{d}</option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                   <div className="field">
-                    <label>Diet</label>
-                    <select value={authDiet} onChange={(e) => setAuthDiet(e.target.value)}>
-                      {DIETS.map((d) => (
-                        <option key={d} value={d}>{d}</option>
+                    <label>Default Budget (₹)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={authBudget}
+                      onChange={(e) => setAuthBudget(Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Allergens</label>
+                    <div className="profile-chips">
+                      {ALLERGEN_OPTIONS.map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          className={`chip ${authAllergens.includes(a) ? "chip-allergen" : ""}`}
+                          onClick={() => toggleList(authAllergens, a, setAuthAllergens)}
+                        >
+                          {authAllergens.includes(a) ? `✕ ${a}` : a}
+                        </button>
                       ))}
-                    </select>
+                    </div>
                   </div>
-                </div>
-                <div className="field">
-                  <label>Default Budget (₹)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={authBudget}
-                    onChange={(e) => setAuthBudget(Number(e.target.value))}
-                  />
-                </div>
-                <div className="field">
-                  <label>Allergens</label>
-                  <div className="profile-chips">
-                    {ALLERGEN_OPTIONS.map((a) => (
-                      <button
-                        key={a}
-                        type="button"
-                        className={`chip ${authAllergens.includes(a) ? "chip-allergen" : ""}`}
-                        onClick={() => toggleList(authAllergens, a, setAuthAllergens)}
-                      >
-                        {authAllergens.includes(a) ? `✕ ${a}` : a}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </>
-            )}
+                </>
+              )}
 
-            <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={authBusy}>
-              {authBusy ? "Please wait..." : authTab === "login" ? "Log in" : "Create account"}
+              <button type="submit" className="btn btn-primary" style={{ width: "100%" }} disabled={authBusy}>
+                {authBusy ? "Please wait..." : authTab === "login" ? "Log in" : "Create account"}
+              </button>
+            </form>
+
+            <div className="divider">— or try instantly —</div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ width: "100%" }}
+              disabled={authBusy}
+              onClick={handleDemoUser}
+            >
+              Quick Demo User (Veg • No Peanut • Bengaluru)
             </button>
-          </form>
-
-          <div className="divider">— or —</div>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            style={{ width: "100%" }}
-            disabled={authBusy}
-            onClick={handleDemoUser}
-          >
-            Quick Demo User (Veg, No Peanut, Bengaluru, ₹500)
-          </button>
+          </div>
         </div>
       </div>
     );
@@ -459,12 +507,18 @@ export default function HomePage() {
 
   const awaitingConfirm = Boolean(confirmState.pending_confirmation_id);
   const needsSecond = confirmState.pending_requires_second && confirmState.yes_count >= 1;
+  const cartCount = cart?.item_count || 0;
 
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <div className="brand">Twiggy Genie</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+          <div className="brand-row">
+            <GenieLogo size={34} />
+            <div className="brand-text">
+              Twiggy <span>Genie</span>
+            </div>
+          </div>
           <div className="profile-chips">
             <span className="chip">{user.city}</span>
             <span className="chip chip-diet">{user.diet}</span>
@@ -487,47 +541,116 @@ export default function HomePage() {
         </div>
       </header>
 
+      <nav className="mobile-tabs" aria-label="Workspace view">
+        <button
+          type="button"
+          className={`mobile-tab ${mobileView === "chat" ? "active" : ""}`}
+          onClick={() => setMobileView("chat")}
+        >
+          Chat with Genie
+        </button>
+        <button
+          type="button"
+          className={`mobile-tab ${mobileView === "cart" ? "active" : ""}`}
+          onClick={() => setMobileView("cart")}
+        >
+          Cart ({cartCount}){cart && cart.total_amount > 0 ? ` • ₹${cart.total_amount}` : ""}
+        </button>
+      </nav>
+
       <main className="workspace">
-        <section className="chat-panel">
+        <section className={`chat-panel ${mobileView === "cart" ? "mobile-hidden" : ""}`}>
           <div className="messages">
             {messages.length === 0 && (
-              <div className="empty-state">
-                <h2>What are you craving?</h2>
-                <p>Genie uses the same MCP tools and blocks allergens, diet mismatches, and unconfirmed orders in backend code.</p>
-                <div className="suggestions">
-                  {[
-                    "Order something spicy under ₹300 in 30 minutes",
-                    "Get me a light meal under ₹400",
-                    "Show me desserts under ₹200",
-                  ].map((s) => (
+              <div className="welcome-card">
+                <img
+                  src="/images/welcome-genie.jpg"
+                  alt="Friendly food genie rising from a golden magic lamp"
+                  className="welcome-img"
+                />
+                <h2>Make a food wish!</h2>
+                <p>
+                  Tell Genie your mood, spice level, or budget. Every order respects your{" "}
+                  <strong>{user.diet}</strong> diet and allergen guardrails automatically.
+                </p>
+                <div className="prompt-grid">
+                  {EXAMPLE_PROMPTS.map((p) => (
                     <button
-                      key={s}
+                      key={p.text}
                       type="button"
-                      className="btn btn-secondary"
-                      onClick={() => sendMessage(s)}
+                      className="prompt-card"
+                      onClick={() => sendMessage(p.text)}
                     >
-                      {s}
+                      <span className="prompt-tag">{p.tag}</span>
+                      {p.text}
                     </button>
                   ))}
                 </div>
               </div>
             )}
 
-            {messages.map((m, idx) => (
-              <div key={idx} className={`msg ${m.role === "user" ? "msg-user" : "msg-assistant"}`}>
-                {m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0 && (
-                  <ToolCallCards calls={m.tool_calls} />
-                )}
-                <div>
-                  {m.content || (sending && idx === messages.length - 1 ? "Thinking..." : "")}
+            {messages.map((m, idx) => {
+              const isLastAssistant =
+                m.role === "assistant" && idx === messages.length - 1;
+              const restaurantCards =
+                m.role === "assistant"
+                  ? extractRestaurantsFromToolCalls(m.tool_calls)
+                  : [];
+
+              return (
+                <div
+                  key={idx}
+                  className={`msg-row ${m.role === "user" ? "msg-row-user" : "msg-row-assistant"}`}
+                >
+                  <div className={`msg ${m.role === "user" ? "msg-user" : "msg-assistant"}`}>
+                    {m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0 && (
+                      <ToolCallCards calls={m.tool_calls} />
+                    )}
+
+                    {m.role === "user" ? (
+                      <div>{m.content}</div>
+                    ) : m.content ? (
+                      <MarkdownText content={m.content} />
+                    ) : sending && isLastAssistant ? (
+                      <div className="typing-indicator">
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                        <span>Genie is thinking...</span>
+                      </div>
+                    ) : null}
+
+                    {restaurantCards.length > 0 && (
+                      <div className="rest-cards">
+                        {restaurantCards.map((rc) => (
+                          <div key={rc.id} className="rest-card">
+                            <img
+                              src={getCuisineImage(rc.cuisine)}
+                              alt={`${rc.cuisine} food at ${rc.name}`}
+                              className="rest-card-img"
+                              loading="lazy"
+                            />
+                            <div className="rest-card-body">
+                              <div className="rest-card-title">{rc.name}</div>
+                              <div className="rest-card-meta">
+                                {rc.cuisine}
+                                {rc.rating !== undefined ? ` • ★ ${rc.rating}` : ""}
+                                {rc.eta_minutes ? ` • ${rc.eta_minutes}m` : ""}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
             <div ref={bottomRef} />
           </div>
 
           {chatError && (
-            <div className="error-box" style={{ margin: "0 18px 8px" }}>
+            <div className="error-box" style={{ margin: "0 20px 8px" }}>
               {chatError}
             </div>
           )}
@@ -542,8 +665,8 @@ export default function HomePage() {
                 </strong>
                 <div style={{ fontSize: 12 }}>
                   {needsSecond
-                    ? "Reply yes one more time to place this large order."
-                    : "Review your cart on the right, then reply yes to place the order."}
+                    ? "Reply yes one more time to confirm this large order."
+                    : "Review your cart, then reply yes to place the order."}
                 </div>
               </div>
               <button
@@ -567,7 +690,7 @@ export default function HomePage() {
             <input
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Ask Genie... e.g. 'something spicy under ₹300' or 'make it two'"
+              placeholder="Ask Genie... e.g. 'spicy paneer under ₹300' or 'make it two'"
               disabled={sending}
             />
             <button type="submit" className="btn btn-primary" disabled={sending || !input.trim()}>
@@ -576,9 +699,9 @@ export default function HomePage() {
           </form>
         </section>
 
-        <aside className="cart-panel">
+        <aside className={`cart-panel ${mobileView === "chat" ? "mobile-hidden" : ""}`}>
           <div className="cart-header">
-            <h3>Live Cart ({cart?.item_count || 0})</h3>
+            <h3>Live Cart ({cartCount})</h3>
             {cart && cart.items.length > 0 && (
               <button
                 type="button"
@@ -595,14 +718,28 @@ export default function HomePage() {
           </div>
 
           {!cart || cart.items.length === 0 ? (
-            <p style={{ color: "#6b7280" }}>Your cart is empty. Ask Genie to add something!</p>
+            <div className="cart-empty">
+              <div style={{ fontWeight: 700, color: "#3b0764", marginBottom: 4 }}>
+                Your cart is empty
+              </div>
+              <div style={{ fontSize: 12 }}>
+                Ask Genie for a dish and it will appear right here with live ETA and totals.
+              </div>
+            </div>
           ) : (
             <>
               {cart.restaurant && (
-                <div className="cart-rest">
-                  <strong>{cart.restaurant.name}</strong>
-                  <div className="cart-item-meta">
-                    {cart.restaurant.cuisine} • {cart.restaurant.city} • ETA {cart.eta_minutes} min
+                <div className="cart-rest-card">
+                  <img
+                    src={getCuisineImage(cart.restaurant.cuisine)}
+                    alt={`${cart.restaurant.cuisine} cuisine at ${cart.restaurant.name}`}
+                    className="cart-rest-img"
+                  />
+                  <div className="cart-rest-info">
+                    <strong>{cart.restaurant.name}</strong>
+                    <div className="cart-item-meta">
+                      {cart.restaurant.cuisine} • {cart.restaurant.city} • ETA {cart.eta_minutes} min
+                    </div>
                   </div>
                 </div>
               )}

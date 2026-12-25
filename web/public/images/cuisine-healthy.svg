@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ECFDF5"/>
+      <stop offset="100%" stop-color="#FFF8F0"/>
+    </linearGradient>
+    <linearGradient id="bowl" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5B21B6"/>
+      <stop offset="100%" stop-color="#2E1065"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" fill="url(#bg)"/>
+  <circle cx="110" cy="70" r="110" fill="#10B981" opacity="0.14"/>
+  <circle cx="560" cy="290" r="120" fill="#F97316" opacity="0.14"/>
+  <ellipse cx="320" cy="284" rx="176" ry="26" fill="#2E1065" opacity="0.12"/>
+  <!-- Salad leaves behind -->
+  <ellipse cx="220" cy="148" rx="46" ry="28" fill="#16A34A" transform="rotate(-24 220 148)"/>
+  <ellipse cx="420" cy="148" rx="46" ry="28" fill="#22C55E" transform="rotate(24 420 148)"/>
+  <ellipse cx="320" cy="128" rx="52" ry="30" fill="#4ADE80"/>
+  <!-- Quinoa & roasted paneer cubes -->
+  <rect x="242" y="138" width="40" height="34" rx="8" fill="#FDBA74" transform="rotate(-12 262 155)"/>
+  <rect x="248" y="142" width="16" height="8" rx="4" fill="#9A3412" opacity="0.5"/>
+  <rect x="352" y="138" width="42" height="34" rx="8" fill="#FB923C" transform="rotate(14 373 155)"/>
+  <rect x="298" y="150" width="44" height="34" rx="8" fill="#FDE68A"/>
+  <!-- Cherry tomatoes -->
+  <circle cx="232" cy="176" r="18" fill="#EA580C"/>
+  <circle cx="226" cy="170" r="5" fill="#FFEDD5" opacity="0.65"/>
+  <circle cx="406" cy="176" r="18" fill="#DC2626"/>
+  <circle cx="400" cy="170" r="5" fill="#FEE2E2" opacity="0.65"/>
+  <!-- Lemon wedge -->
+  <path d="M276 178A42 42 0 0 1 352 178Z" fill="#FACC15"/>
+  <path d="M286 178A32 32 0 0 1 342 178Z" fill="#FEF08A"/>
+  <!-- Purple ceramic bowl -->
+  <path d="M150 178H490C476 266 408 292 320 292C232 292 164 266 150 178Z" fill="url(#bowl)"/>
+  <rect x="144" y="170" width="352" height="18" rx="9" fill="#DDD6FE"/>
+  <!-- Leaf icon -->
+  <path d="M498 92C498 118 522 128 538 114C538 88 514 78 498 92Z" fill="#16A34A"/>
+  <circle cx="136" cy="212" r="8" fill="#F97316"/>
+</svg>

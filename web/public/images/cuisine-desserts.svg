@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFF8F0"/>
+      <stop offset="100%" stop-color="#FFEDD5"/>
+    </linearGradient>
+    <linearGradient id="gj" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="55%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#7C2D12"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" fill="url(#bg)"/>
+  <circle cx="530" cy="70" r="110" fill="#5B21B6" opacity="0.1"/>
+  <circle cx="100" cy="300" r="115" fill="#F97316" opacity="0.14"/>
+  <!-- Plate shadow -->
+  <ellipse cx="320" cy="276" rx="190" ry="30" fill="#3B0764" opacity="0.14"/>
+  <!-- Serving bowl -->
+  <path d="M148 188H492C482 260 412 284 320 284C228 284 158 260 148 188Z" fill="#3B0764"/>
+  <ellipse cx="320" cy="188" rx="172" ry="44" fill="#F3E8FF"/>
+  <!-- Syrup -->
+  <ellipse cx="320" cy="190" rx="154" ry="36" fill="#FDE68A" opacity="0.8"/>
+  <!-- Gulab Jamun spheres -->
+  <circle cx="255" cy="176" r="46" fill="url(#gj)"/>
+  <circle cx="385" cy="178" r="46" fill="url(#gj)"/>
+  <circle cx="320" cy="152" r="48" fill="url(#gj)"/>
+  <!-- Gloss highlights -->
+  <ellipse cx="240" cy="158" rx="14" ry="8" fill="#FDE68A" opacity="0.55" transform="rotate(-25 240 158)"/>
+  <ellipse cx="304" cy="133" rx="15" ry="9" fill="#FDE68A" opacity="0.6" transform="rotate(-25 304 133)"/>
+  <ellipse cx="369" cy="159" rx="14" ry="8" fill="#FDE68A" opacity="0.55" transform="rotate(-25 369 159)"/>
+  <!-- Pistachio slivers & rose petals -->
+  <ellipse cx="324" cy="126" rx="8" ry="3.5" fill="#4ADE80" transform="rotate(20 324 126)"/>
+  <ellipse cx="306" cy="138" rx="7" ry="3" fill="#22C55E" transform="rotate(-25 306 138)"/>
+  <ellipse cx="390" cy="152" rx="7" ry="3" fill="#4ADE80" transform="rotate(-15 390 152)"/>
+  <ellipse cx="250" cy="152" rx="7" ry="3" fill="#EC4899" transform="rotate(22 250 152)"/>
+  <ellipse cx="340" cy="144" rx="6" ry="3" fill="#F43F5E" transform="rotate(-10 340 144)"/>
+  <!-- Sparkles -->
+  <path d="M138 110L143 123L156 128L143 133L138 146L133 133L120 128L133 123Z" fill="#EA580C"/>
+  <path d="M498 96L502 106L512 110L502 114L498 124L494 114L484 110L494 106Z" fill="#5B21B6"/>
+</svg>
