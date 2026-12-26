@@ -237,11 +237,20 @@ def _check_place_order_gate(
         )
     required_yes = 2 if pending_requires_second else 1
     if yes_count < required_yes:
+        if pending_requires_second:
+            return (
+                False,
+                (
+                    "Blocked by safety gate: this order exceeds ₹2,000 and requires a SECOND explicit "
+                    "'yes' confirmation from the user. Ask the user to reply 'yes' one more time."
+                ),
+                False,
+            )
         return (
             False,
             (
-                "Blocked by safety gate: this order exceeds ₹2,000 and requires a SECOND explicit "
-                "'yes' confirmation from the user. Ask the user to reply 'yes' one more time."
+                "Blocked by safety gate: the user has not confirmed the latest order preview yet. "
+                "Ask the user to reply 'yes' to confirm."
             ),
             False,
         )
@@ -291,13 +300,64 @@ async def run_genie_turn_stream(
     had_place_order_success = False
     latest_cart: dict[str, Any] | None = None
 
-    # Fast deterministic guard: if user gave 1st "yes" on a >₹2,000 preview, ask for 2nd "yes"
-    # immediately without risking accidental model confusion.
+    # Fast deterministic confirmation handling (saves tokens & prevents LLM from calling
+    # preview_order again and accidentally resetting yes_count).
+    required_yes = 2 if pending_req_second else 1
     if user_is_yes and pending_cid and pending_req_second and yes_count == 1:
         final_reply = (
             f"Just to be completely sure — this order is ₹{pending_total}, which is above ₹2,000. "
             "Please reply **yes** one more time to confirm and place the order."
         )
+    elif user_is_yes and pending_cid and yes_count >= required_yes:
+        args = {
+            "confirmation_id": pending_cid,
+            "second_confirmation": bool(pending_req_second),
+        }
+        yield {"type": "tool_call", "name": "place_order", "arguments": args}
+        t_tool = time.perf_counter()
+        tool_result, is_error = await mcp_client.call_tool("place_order", args)
+        tool_ms = round((time.perf_counter() - t_tool) * 1000.0, 1)
+        entry = {
+            "name": "place_order",
+            "arguments": args,
+            "result": tool_result,
+            "is_error": is_error,
+            "blocked_by_gate": False,
+            "latency_ms": tool_ms,
+        }
+        tool_log.append(entry)
+        yield {"type": "tool_result", **entry}
+
+        if not is_error:
+            had_place_order_success = True
+            pending_cid = None
+            pending_total = None
+            pending_req_second = False
+            yes_count = 0
+            items_summary = ", ".join(
+                f"{i.get('quantity', 1)}× {i.get('name', 'item')}"
+                for i in (tool_result.get("items") or [])
+            )
+            final_reply = (
+                f"**Order placed!**\n\n"
+                f"- **Order ID:** `{tool_result.get('order_id')}`\n"
+                f"- **Restaurant:** {tool_result.get('restaurant_name')}\n"
+                f"- **Items:** {items_summary}\n"
+                f"- **Total:** ₹{tool_result.get('total_amount')}\n"
+                f"- **ETA:** {tool_result.get('eta_minutes')} minutes\n"
+                f"- **Status:** {tool_result.get('status')}\n"
+                f"- **Delivery Address:** {tool_result.get('delivery_address')}"
+            )
+        else:
+            pending_cid = None
+            pending_total = None
+            pending_req_second = False
+            yes_count = 0
+            err_msg = tool_result.get("error") or "The preview could not be confirmed."
+            final_reply = (
+                f"I couldn't place that order: {err_msg}\n\n"
+                "Let me know if you'd like me to prepare a fresh order preview."
+            )
     else:
         for _round in range(max_rounds):
             resp = await adapter.generate(
@@ -311,18 +371,22 @@ async def run_genie_turn_stream(
                 final_reply = resp.text or "Done! Let me know what you'd like to do next."
                 break
 
-            # Append model turn preserving thought signatures if present.
+            # Append model turn preserving tool call IDs (Groq) and thought signatures (Gemini).
             model_parts = resp.raw_model_parts if resp.raw_model_parts else [
                 {
-                    "functionCall": {"name": tc.name, "args": tc.arguments},
+                    "functionCall": {
+                        "id": tc.id or f"call_{i}",
+                        "name": tc.name,
+                        "args": tc.arguments,
+                    },
                     **({"thoughtSignature": tc.thought_signature} if tc.thought_signature else {}),
                 }
-                for tc in resp.tool_calls
+                for i, tc in enumerate(resp.tool_calls)
             ]
             contents.append({"role": "model", "parts": model_parts})
 
             function_response_parts: list[dict[str, Any]] = []
-            for tc in resp.tool_calls:
+            for i, tc in enumerate(resp.tool_calls):
                 args = dict(tc.arguments)
                 yield {"type": "tool_call", "name": tc.name, "arguments": args}
                 t_tool = time.perf_counter()
@@ -387,6 +451,7 @@ async def run_genie_turn_stream(
                 function_response_parts.append(
                     {
                         "functionResponse": {
+                            "id": tc.id or f"call_{i}",
                             "name": tc.name,
                             "response": tool_result,
                         }

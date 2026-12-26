@@ -12,7 +12,14 @@ from sqlalchemy import func, select
 
 from app.db import create_engine_from_url, get_session_factory, init_db
 from app.genie import is_explicit_yes
-from app.llm import LLMResponse, LLMUsage, ToolCall
+from app.llm import (
+    FRIENDLY_RATE_LIMIT_MSG,
+    LLMResponse,
+    LLMUsage,
+    RateLimitError,
+    ToolCall,
+    _contents_to_openai_messages,
+)
 from app.main import create_app
 from app.models import Dish, Order, Restaurant
 from app.seed import seed_database
@@ -222,3 +229,58 @@ def test_cart_edit_invalidates_pending_yes(genie_env) -> None:
     assert len(hist["messages"]) == 4
     assert client.post("/api/chat/reset", headers=headers).json()["reset"] is True
     assert client.get("/api/chat/history", headers=headers).json()["messages"] == []
+
+
+def test_openai_groq_multi_turn_tool_translation() -> None:
+    contents = [
+        {"role": "user", "parts": [{"text": "find dosa"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "fc_1", "name": "search_restaurants", "args": {"query": "dosa"}}}
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "id": "fc_1",
+                        "name": "search_restaurants",
+                        "response": {"results": [{"id": "R001", "name": "Chaat Hub 1"}], "note": None},
+                    }
+                }
+            ],
+        },
+    ]
+    msgs = _contents_to_openai_messages("sys prompt", contents)
+    assert msgs[0] == {"role": "system", "content": "sys prompt"}
+    assert msgs[1] == {"role": "user", "content": "find dosa"}
+    assert msgs[2]["role"] == "assistant"
+    assert msgs[2]["tool_calls"][0]["id"] == "fc_1"
+    assert msgs[2]["tool_calls"][0]["function"]["name"] == "search_restaurants"
+    assert msgs[3]["role"] == "tool"
+    assert msgs[3]["tool_call_id"] == "fc_1"
+    assert "note" not in msgs[3]["content"]
+
+
+def test_rate_limit_shows_short_friendly_message_never_raw_json(genie_env) -> None:
+    client, app, _factory = genie_env
+    tok = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    class RateLimitedLLM:
+        async def generate(self, *, system_prompt: str, contents: list[dict], tools: list[dict]):
+            raise RateLimitError()
+
+    app.state.llm_override = RateLimitedLLM()
+    resp = client.post("/api/chat/stream", headers=headers, json={"message": "hello"})
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    err = next(e for e in events if e["type"] == "error")
+    assert err["message"] == FRIENDLY_RATE_LIMIT_MSG
+    assert "{" not in err["message"]
+    assert "429" not in err["message"]

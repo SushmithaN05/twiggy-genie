@@ -19,8 +19,8 @@ services:
       - key: MCP_RESOURCE_URL
         sync: false
       - key: LLM_PROVIDER
-        value: "gemini"
-      - key: GEMINI_MODEL
-        value: "gemini-3-flash-preview"
-      - key: GEMINI_API_KEY
+        value: "groq"
+      - key: GROQ_MODEL
+        value: "openai/gpt-oss-120b"
+      - key: GROQ_API_KEY
         sync: false

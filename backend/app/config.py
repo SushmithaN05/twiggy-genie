@@ -89,9 +89,9 @@ def get_settings() -> Settings:
             ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
         ),
         mcp_allow_all_hosts=_parse_bool(os.getenv("MCP_ALLOW_ALL_HOSTS"), default=False),
-        llm_provider=os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
+        llm_provider=os.getenv("LLM_PROVIDER", "groq").strip().lower(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3-flash-preview").strip(),
         groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
-        groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
+        groq_model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip(),
     )

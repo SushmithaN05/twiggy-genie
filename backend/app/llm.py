@@ -1,12 +1,14 @@
-"""Small LLM tool-calling adapter supporting Gemini (default) and Groq.
+"""Small LLM tool-calling adapter supporting Groq (default) and Gemini.
 
-No agent framework is used — this module only performs one structured
-model call per step and returns text, tool calls, token usage, and estimated cost.
+No agent framework is used — this module performs one structured model call per
+step and returns text, tool calls, token usage, and estimated cost.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,15 +16,26 @@ import httpx
 
 from app.config import get_settings
 
+FRIENDLY_RATE_LIMIT_MSG = (
+    "Genie is temporarily busy right now (rate limit reached). "
+    "Please wait a few seconds and try again."
+)
+
 # Estimated USD per 1M tokens (list rates for eval cost reporting; free tier is $0 billed).
 _MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "openai/gpt-oss-120b": (0.15, 0.75),
+    "openai/gpt-oss-20b": (0.075, 0.30),
+    "qwen/qwen3.8-27b": (0.29, 0.59),
+    "llama-3.3-70b-versatile": (0.59, 0.79),
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.0-flash": (0.10, 0.40),
     "gemini-3-flash-preview": (0.50, 3.00),
     "gemini-flash-latest": (0.30, 2.50),
-    "llama-3.3-70b-versatile": (0.59, 0.79),
 }
+
+_RETRY_IN_RE = re.compile(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)", re.IGNORECASE)
+_DURATION_TOKEN_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ms|s|m)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -56,10 +69,64 @@ class LLMResponse:
 class LLMError(RuntimeError):
     """Raised when the LLM provider returns an unrecoverable error."""
 
+    def __init__(self, message: str, *, status_code: int | None = None, user_message: str | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.user_message = user_message or "Genie ran into a temporary AI error. Please try again."
+
+
+class RateLimitError(LLMError):
+    """Raised when provider rate limits (HTTP 429) remain exhausted after retries."""
+
+    def __init__(self, message: str = FRIENDLY_RATE_LIMIT_MSG) -> None:
+        super().__init__(message, status_code=429, user_message=FRIENDLY_RATE_LIMIT_MSG)
+
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
-    in_rate, out_rate = _MODEL_PRICING_PER_1M.get(model, (0.30, 2.50))
+    in_rate, out_rate = _MODEL_PRICING_PER_1M.get(model, (0.15, 0.75))
     return (input_tokens * in_rate + output_tokens * out_rate) / 1_000_000.0
+
+
+def _parse_retry_delay_seconds(resp: httpx.Response, attempt: int, max_delay: float = 30.0) -> float:
+    """Compute a smart backoff delay from Retry-After, Groq reset headers, or error text."""
+    retry_after = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
+    if retry_after:
+        try:
+            return min(max(float(retry_after.strip()) + 0.5, 1.0), max_delay)
+        except ValueError:
+            pass
+
+    reset_tokens = resp.headers.get("x-ratelimit-reset-tokens")
+    if reset_tokens:
+        total = 0.0
+        for num, unit in _DURATION_TOKEN_RE.findall(reset_tokens):
+            val = float(num)
+            if unit.lower() == "ms":
+                total += val / 1000.0
+            elif unit.lower() == "m":
+                total += val * 60.0
+            else:
+                total += val
+        if total > 0:
+            return min(max(total + 0.8, 1.0), max_delay)
+
+    match = _RETRY_IN_RE.search(resp.text or "")
+    if match:
+        val = float(match.group(1))
+        unit = match.group(2).lower()
+        secs = val / 1000.0 if unit == "ms" else (val * 60.0 if unit == "m" else val)
+        return min(max(secs + 0.8, 1.0), max_delay)
+
+    return min(2.5 * (2 ** attempt), max_delay)
+
+
+def _strip_none_deep(obj: Any) -> Any:
+    """Remove null values and tighten payloads so tool responses stay within TPM limits."""
+    if isinstance(obj, dict):
+        return {k: _strip_none_deep(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, list):
+        return [_strip_none_deep(v) for v in obj]
+    return obj
 
 
 def sanitize_schema_for_gemini(schema: dict[str, Any] | None) -> dict[str, Any]:
@@ -130,8 +197,113 @@ def sanitize_schema_for_gemini(schema: dict[str, Any] | None) -> dict[str, Any]:
     return converted
 
 
+def _sanitize_schema_for_openai(schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Ensure tool schema is clean JSON Schema accepted by Groq/OpenAI-compatible models."""
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+
+    def _clean(node: Any) -> Any:
+        if isinstance(node, dict):
+            cleaned: dict[str, Any] = {}
+            for k, v in node.items():
+                if k in {"title", "$defs"}:
+                    continue
+                cleaned[k] = _clean(v)
+            return cleaned
+        if isinstance(node, list):
+            return [_clean(i) for i in node]
+        return node
+
+    out = _clean(schema)
+    if out.get("type") != "object":
+        return {"type": "object", "properties": {}}
+    out.setdefault("properties", {})
+    return out
+
+
+def _contents_to_openai_messages(
+    system_prompt: str, contents: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Translate internal multi-turn contents (text, functionCall, functionResponse) to OpenAI format."""
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    call_counter = 0
+
+    for turn in contents:
+        role = turn.get("role")
+        parts = turn.get("parts") or []
+
+        if role == "model":
+            texts = [str(p["text"]) for p in parts if "text" in p and p["text"] is not None]
+            fc_parts = [p["functionCall"] for p in parts if "functionCall" in p]
+            if fc_parts:
+                tool_calls = []
+                for fc in fc_parts:
+                    call_counter += 1
+                    cid = str(fc.get("id") or f"call_{call_counter}")
+                    name = str(fc.get("name") or "")
+                    args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                    tool_calls.append(
+                        {
+                            "id": cid,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": json.dumps(args, separators=(",", ":")),
+                            },
+                        }
+                    )
+                msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": "\n".join(texts).strip() or None,
+                    "tool_calls": tool_calls,
+                }
+                messages.append(msg)
+            elif texts:
+                messages.append({"role": "assistant", "content": "\n".join(texts).strip()})
+            continue
+
+        # user role: may contain text OR functionResponse parts
+        fr_parts = [p["functionResponse"] for p in parts if "functionResponse" in p]
+        if fr_parts:
+            for fr in fr_parts:
+                cid = str(fr.get("id") or "")
+                name = str(fr.get("name") or "")
+                resp_obj = _strip_none_deep(fr.get("response") or {})
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid or f"call_{name}",
+                        "name": name,
+                        "content": json.dumps(resp_obj, separators=(",", ":")),
+                    }
+                )
+        texts = [str(p["text"]) for p in parts if "text" in p and p["text"] is not None]
+        if texts:
+            messages.append({"role": "user", "content": "\n".join(texts).strip()})
+
+    return messages
+
+
+def _strip_ids_for_gemini(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove OpenAI-only `id` keys from functionCall/functionResponse before sending to Gemini."""
+    cleaned: list[dict[str, Any]] = []
+    for turn in contents:
+        new_parts = []
+        for p in turn.get("parts") or []:
+            if "functionCall" in p and isinstance(p["functionCall"], dict):
+                fc = {k: v for k, v in p["functionCall"].items() if k != "id"}
+                new_parts.append({**p, "functionCall": fc})
+            elif "functionResponse" in p and isinstance(p["functionResponse"], dict):
+                fr = {k: v for k, v in p["functionResponse"].items() if k != "id"}
+                new_parts.append({**p, "functionResponse": fr})
+            else:
+                new_parts.append(p)
+        cleaned.append({"role": turn.get("role", "user"), "parts": new_parts})
+    return cleaned
+
+
 class LLMAdapter:
-    """Unified async tool-calling adapter (Gemini default, Groq optional)."""
+    """Unified async tool-calling adapter (Groq default, Gemini optional)."""
 
     def __init__(
         self,
@@ -143,14 +315,14 @@ class LLMAdapter:
         max_retries: int = 3,
     ) -> None:
         settings = get_settings()
-        self.provider = (provider or settings.llm_provider or "gemini").lower()
-        if self.provider == "groq":
-            self.api_key = api_key if api_key is not None else settings.groq_api_key
-            self.model = model or settings.groq_model
-        else:
-            self.provider = "gemini"
+        self.provider = (provider or settings.llm_provider or "groq").lower()
+        if self.provider == "gemini":
             self.api_key = api_key if api_key is not None else settings.gemini_api_key
             self.model = model or settings.gemini_model
+        else:
+            self.provider = "groq"
+            self.api_key = api_key if api_key is not None else settings.groq_api_key
+            self.model = model or settings.groq_model
         self.timeout = timeout
         self.max_retries = max_retries
 
@@ -162,11 +334,14 @@ class LLMAdapter:
         tools: list[dict[str, Any]],
     ) -> LLMResponse:
         if not self.api_key:
-            key_name = "GROQ_API_KEY" if self.provider == "groq" else "GEMINI_API_KEY"
-            raise LLMError(f"Missing {key_name} in environment/.env.")
-        if self.provider == "groq":
-            return await self._call_groq(system_prompt=system_prompt, contents=contents, tools=tools)
-        return await self._call_gemini(system_prompt=system_prompt, contents=contents, tools=tools)
+            key_name = "GEMINI_API_KEY" if self.provider == "gemini" else "GROQ_API_KEY"
+            raise LLMError(
+                f"Missing {key_name} in environment/.env.",
+                user_message=f"Server AI key ({key_name}) is not configured yet.",
+            )
+        if self.provider == "gemini":
+            return await self._call_gemini(system_prompt=system_prompt, contents=contents, tools=tools)
+        return await self._call_groq(system_prompt=system_prompt, contents=contents, tools=tools)
 
     async def _call_gemini(
         self,
@@ -189,32 +364,39 @@ class LLMAdapter:
         )
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": contents,
+            "contents": _strip_ids_for_gemini(contents),
             "generationConfig": {"temperature": 0.2},
         }
         if declarations:
             payload["tools"] = [{"functionDeclarations": declarations}]
 
-        last_err: str = ""
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             for attempt in range(self.max_retries + 1):
                 try:
                     resp = await client.post(url, params={"key": self.api_key}, json=payload)
                 except httpx.HTTPError as exc:
-                    last_err = str(exc)
                     if attempt < self.max_retries:
                         await asyncio.sleep(2 ** attempt)
                         continue
-                    raise LLMError(f"Gemini request failed: {exc}") from exc
+                    raise LLMError(
+                        f"Gemini request failed: {exc}",
+                        user_message="Genie could not reach the AI service. Please try again.",
+                    ) from exc
 
-                if resp.status_code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
-                    last_err = resp.text[:300]
-                    retry_after = resp.headers.get("Retry-After")
-                    delay = float(retry_after) if retry_after and retry_after.isdigit() else 2.0 * (2 ** attempt)
-                    await asyncio.sleep(min(delay, 25.0))
+                if resp.status_code == 429:
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(_parse_retry_delay_seconds(resp, attempt))
+                        continue
+                    raise RateLimitError()
+                if resp.status_code in {500, 502, 503, 504} and attempt < self.max_retries:
+                    await asyncio.sleep(2.0 * (2 ** attempt))
                     continue
                 if resp.status_code >= 400:
-                    raise LLMError(f"Gemini HTTP {resp.status_code}: {resp.text[:400]}")
+                    raise LLMError(
+                        f"Gemini HTTP {resp.status_code}",
+                        status_code=resp.status_code,
+                        user_message="Genie ran into a temporary AI error. Please try again.",
+                    )
 
                 data = resp.json()
                 candidates = data.get("candidates") or []
@@ -254,7 +436,7 @@ class LLMAdapter:
                     raw_model_parts=list(parts),
                 )
 
-        raise LLMError(f"Gemini failed after retries: {last_err}")
+        raise RateLimitError()
 
     async def _call_groq(
         self,
@@ -263,21 +445,14 @@ class LLMAdapter:
         contents: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> LLMResponse:
-        # Minimal OpenAI-compatible translation for optional Groq fallback.
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for turn in contents:
-            role = "assistant" if turn.get("role") == "model" else "user"
-            parts = turn.get("parts") or []
-            texts = [p["text"] for p in parts if "text" in p]
-            if texts:
-                messages.append({"role": role, "content": "\n".join(texts)})
+        messages = _contents_to_openai_messages(system_prompt, contents)
         oa_tools = [
             {
                 "type": "function",
                 "function": {
                     "name": t["name"],
                     "description": t.get("description", ""),
-                    "parameters": t.get("inputSchema") or {"type": "object", "properties": {}},
+                    "parameters": _sanitize_schema_for_openai(t.get("inputSchema")),
                 },
             }
             for t in tools
@@ -293,34 +468,74 @@ class LLMAdapter:
         }
         if oa_tools:
             body["tools"] = oa_tools
+            body["tool_choice"] = "auto"
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json=body,
-            )
-            if resp.status_code >= 400:
-                raise LLMError(f"Groq HTTP {resp.status_code}: {resp.text[:400]}")
-            data = resp.json()
-            msg = data["choices"][0]["message"]
-            tool_calls = []
-            for tc in msg.get("tool_calls") or []:
-                import json as _json
+            for attempt in range(self.max_retries + 1):
+                try:
+                    resp = await client.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers=headers,
+                        json=body,
+                    )
+                except httpx.HTTPError as exc:
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(2 ** attempt)
+                        continue
+                    raise LLMError(
+                        f"Groq request failed: {exc}",
+                        user_message="Genie could not reach the AI service. Please try again.",
+                    ) from exc
 
-                fn = tc.get("function") or {}
-                raw_args = fn.get("arguments") or "{}"
-                args = _json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                tool_calls.append(ToolCall(id=tc.get("id", ""), name=fn.get("name", ""), arguments=args))
-            u = data.get("usage") or {}
-            in_tok = int(u.get("prompt_tokens") or 0)
-            out_tok = int(u.get("completion_tokens") or 0)
-            return LLMResponse(
-                text=(msg.get("content") or "").strip(),
-                tool_calls=tool_calls,
-                usage=LLMUsage(
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    cost_usd=estimate_cost_usd(self.model, in_tok, out_tok),
-                ),
-            )
+                if resp.status_code == 429:
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(_parse_retry_delay_seconds(resp, attempt))
+                        continue
+                    raise RateLimitError()
+                if resp.status_code in {500, 502, 503, 504} and attempt < self.max_retries:
+                    await asyncio.sleep(2.0 * (2 ** attempt))
+                    continue
+                if resp.status_code >= 400:
+                    raise LLMError(
+                        f"Groq HTTP {resp.status_code}",
+                        status_code=resp.status_code,
+                        user_message="Genie ran into a temporary AI error. Please try again.",
+                    )
+
+                data = resp.json()
+                msg = data["choices"][0]["message"]
+                tool_calls: list[ToolCall] = []
+                raw_parts: list[dict[str, Any]] = []
+                content_text = (msg.get("content") or "").strip()
+                if content_text:
+                    raw_parts.append({"text": content_text})
+
+                for idx, tc in enumerate(msg.get("tool_calls") or []):
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except json.JSONDecodeError:
+                        args = {}
+                    call_id = str(tc.get("id") or f"call_{idx}")
+                    name = str(fn.get("name") or "")
+                    tool_calls.append(ToolCall(id=call_id, name=name, arguments=args))
+                    raw_parts.append(
+                        {"functionCall": {"id": call_id, "name": name, "args": args}}
+                    )
+
+                u = data.get("usage") or {}
+                in_tok = int(u.get("prompt_tokens") or 0)
+                out_tok = int(u.get("completion_tokens") or 0)
+                return LLMResponse(
+                    text=content_text,
+                    tool_calls=tool_calls,
+                    usage=LLMUsage(
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        cost_usd=estimate_cost_usd(self.model, in_tok, out_tok),
+                    ),
+                    raw_model_parts=raw_parts,
+                )
+
+        raise RateLimitError()

@@ -489,9 +489,10 @@ def create_app(
                 ):
                     yield f"data: {json.dumps(event)}\n\n"
             except LLMError as exc:
-                yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
-            except Exception as exc:
-                yield f"data: {json.dumps({'type': 'error', 'message': f'Unexpected error: {exc}'})}\n\n"
+                # Never leak raw provider JSON to the user UI.
+                yield f"data: {json.dumps({'type': 'error', 'message': exc.user_message})}\n\n"
+            except Exception:
+                yield f"data: {json.dumps({'type': 'error', 'message': 'Something went wrong. Please try again in a moment.'})}\n\n"
 
         return StreamingResponse(
             _event_gen(),
