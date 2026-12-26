@@ -11,7 +11,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from app.db import create_engine_from_url, get_session_factory, init_db
-from app.genie import is_explicit_yes
+from app.genie import (
+    _build_gemini_contents,
+    _compact_tool_result_for_llm,
+    _compact_tools_for_llm,
+    is_explicit_yes,
+)
 from app.llm import (
     FRIENDLY_RATE_LIMIT_MSG,
     LLMResponse,
@@ -371,3 +376,155 @@ def test_request_budget_overrides_profile_and_make_it_two_leaves_cart_unchanged(
     reuse = client.post("/api/orders", headers=headers, json={"confirmation_id": old_cid})
     assert reuse.status_code == 409
     assert reuse.json()["error"] == "confirmation_expired"
+
+
+def test_atomic_dish_swap_and_failure_leaves_cart_unchanged(genie_env) -> None:
+    client, _app, factory = genie_env
+    with factory() as s:
+        veg_open = (
+            s.scalars(
+                select(Dish)
+                .join(Restaurant)
+                .where(
+                    Restaurant.is_open.is_(True),
+                    Restaurant.city == "Bengaluru",
+                    Dish.veg_type == "veg",
+                    Dish.price <= 350,
+                )
+                .order_by(Dish.id)
+            ).all()
+        )
+        safe = [d for d in veg_open if "peanut" not in (d.allergens or [])]
+        dish_a = safe[0]
+        # Another safe dish (prefer different restaurant to prove cross-restaurant swap works!)
+        dish_b = next(d for d in safe if d.restaurant_id != dish_a.restaurant_id)
+        peanut_dish = next(
+            d
+            for d in s.scalars(
+                select(Dish).join(Restaurant).where(Restaurant.is_open.is_(True), Dish.veg_type == "veg")
+            ).all()
+            if "peanut" in (d.allergens or [])
+        )
+
+    tok = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    assert client.post(
+        "/api/cart/items", headers=headers, json={"dish_id": dish_a.id, "quantity": 1}
+    ).status_code == 200
+
+    # 1) Swap to peanut dish -> blocked & cart still has ONLY dish_a!
+    bad_swap = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": peanut_dish.id, "quantity": 1, "replace_dish_id": dish_a.id},
+    )
+    assert bad_swap.status_code == 400
+    assert bad_swap.json()["error"] == "allergen_conflict"
+    cart1 = client.get("/api/cart", headers=headers).json()
+    assert [i["dish_id"] for i in cart1["items"]] == [dish_a.id]
+
+    # 2) Swap to safe dish_b (even from a different restaurant!) -> succeeds atomically!
+    ok_swap = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": dish_b.id, "quantity": 1, "replace_dish_id": dish_a.id},
+    )
+    assert ok_swap.status_code == 200
+    cart2 = ok_swap.json()
+    assert [i["dish_id"] for i in cart2["items"]] == [dish_b.id]
+
+
+def test_llm_token_compaction_preserves_safety_and_omits_confirmation_secret() -> None:
+    full_search = {
+        "results": [
+            {
+                "id": f"R{i:03d}",
+                "name": f"Rest {i}",
+                "city": "Bengaluru",
+                "cuisine": "South Indian",
+                "rating": 4.5,
+                "open_hours": "10:00-23:00",
+                "is_open": True,
+                "price_band": 2,
+                "eta_minutes": 20,
+                "accepting_orders": True,
+                "matching_dish_count": 10,
+                "sample_dishes": [
+                    {
+                        "id": f"D{i:03d}{j}",
+                        "restaurant_id": f"R{i:03d}",
+                        "name": f"Dosa {j}",
+                        "base_name": "Dosa",
+                        "variant": "Regular",
+                        "veg_type": "veg",
+                        "jain_friendly": True,
+                        "spice_level": 3,
+                        "allergens": ["dairy"],
+                        "price": 250,
+                        "prep_minutes": 15,
+                        "rating": 4.4,
+                        "categories": ["lunch", "dinner", "light"],
+                        "eta_minutes": 20,
+                    }
+                    for j in range(3)
+                ],
+            }
+            for i in range(10)
+        ],
+        "total": 10,
+        "suggestions": [],
+    }
+    compact_search = _compact_tool_result_for_llm("search_restaurants", full_search, False)
+    assert len(json.dumps(compact_search)) < len(json.dumps(full_search)) * 0.35
+    assert len(compact_search["results"]) == 5
+    assert len(compact_search["results"][0]["dishes"]) == 2
+    assert compact_search["results"][0]["dishes"][0]["alg"] == ["dairy"]
+
+    # preview_order omits raw confirmation_id from LLM context
+    compact_prev = _compact_tool_result_for_llm(
+        "preview_order",
+        {
+            "confirmation_id": "SUPER_SECRET_TOKEN",
+            "restaurant": {"name": "Chaat Hub 1"},
+            "items": [{"dish_id": "D0001", "name": "Dosa", "unit_price": 250, "quantity": 1}],
+            "total_amount": 250,
+            "eta_minutes": 20,
+            "delivery_address": "12 MG Road",
+            "requires_second_confirm": False,
+        },
+        False,
+    )
+    assert "SUPER_SECRET_TOKEN" not in json.dumps(compact_prev)
+    assert compact_prev["preview_ready"] is True
+
+    # Chat history capped at 6 messages and long assistant replies truncated
+    history = [{"role": "assistant" if i % 2 else "user", "content": "x" * 600} for i in range(14)]
+    contents = _build_gemini_contents(history, "make it two")
+    assert len(contents) == 7  # 6 history + 1 current
+    assert len(contents[1]["parts"][0]["text"]) <= 325
+
+    # Compact tools hide budget args but expose replace_dish_id
+    compacted_tools = _compact_tools_for_llm(
+        [
+            {
+                "name": "add_to_cart",
+                "description": "very long description " * 20,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "dish_id": {"type": "string"},
+                        "replace_dish_id": {"type": "string"},
+                        "budget": {"type": "integer"},
+                    },
+                },
+            }
+        ]
+    )
+    props = compacted_tools[0]["inputSchema"]["properties"]
+    assert "replace_dish_id" in props
+    assert "budget" not in props
+    assert len(compacted_tools[0]["description"]) < 120

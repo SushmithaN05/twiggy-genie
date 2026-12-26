@@ -52,7 +52,7 @@ Full breakdown, audit of 0-tool-call intents, and failure fixes are in [EVALS.md
 | --- | --- |
 | `search_restaurants` | Search restaurants/dishes using user's city, diet, allergens, price, spice, rating, category, and ETA |
 | `get_menu` | Fetch a restaurant's menu (no `description`), filtered for the user's diet & allergens by default |
-| `add_to_cart` | Add/replace dish quantity; enforces open status, diet, allergens, and budget before mutating |
+| `add_to_cart` | Add/replace dish quantity (`replace_quantity=true` for "make it two") or atomically swap (`replace_dish_id`); enforces open status, diet, allergens, and budget before mutating |
 | `view_cart` | View authenticated user's cart, total, ETA, and delivery address |
 | `preview_order` | Re-validate rules and issue a single-use 5-minute `confirmation_id` |
 | `place_order` | Atomically consume `confirmation_id` and place the order (`second_confirmation=true` required above ₹2,000) |

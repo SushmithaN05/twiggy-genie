@@ -249,17 +249,17 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
     @mcp.tool(
         name="add_to_cart",
         description=(
-            "Add a dish (by exact dish_id, e.g. D0001) to the authenticated user's cart. "
-            "Strictly blocks closed restaurants, diet violations, user allergens, and over-budget "
-            "cart totals (leaving the cart unchanged if blocked). "
-            "Set replace_quantity=True to overwrite the existing quantity (e.g. 'make it two'). "
-            "Pass budget to enforce a request-stated budget instead of the profile budget."
+            "Add a dish (by exact dish_id) to the user's cart. Blocks closed restaurants, "
+            "diet violations, allergens, and over-budget totals (leaving cart unchanged). "
+            "Use replace_quantity=True for 'make it two'. "
+            "Use replace_dish_id to atomically swap one dish out for this new dish."
         ),
     )
     def add_to_cart(
         dish_id: str,
         quantity: int = 1,
         replace_quantity: bool = False,
+        replace_dish_id: str | None = None,
         budget: int | None = None,
         confirm_over_budget: bool = False,
     ) -> CartOut:
@@ -272,6 +272,7 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
                     dish_id=dish_id,
                     quantity=quantity,
                     replace_quantity=replace_quantity,
+                    replace_dish_id=replace_dish_id,
                     budget=budget,
                     confirm_over_budget=confirm_over_budget,
                 )

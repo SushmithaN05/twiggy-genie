@@ -358,6 +358,7 @@ def create_app(
                 dish_id=body.dish_id,
                 quantity=body.quantity,
                 replace_quantity=body.replace_quantity,
+                replace_dish_id=body.replace_dish_id,
                 budget=body.budget,
                 confirm_over_budget=body.confirm_over_budget,
             )

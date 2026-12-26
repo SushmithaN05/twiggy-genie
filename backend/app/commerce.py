@@ -234,6 +234,7 @@ def add_to_cart(
     dish_id: str,
     quantity: int = 1,
     replace_quantity: bool = False,
+    replace_dish_id: str | None = None,
     budget: int | None = None,
     confirm_over_budget: bool = False,
     enforce_open_hours: bool | None = None,
@@ -242,16 +243,19 @@ def add_to_cart(
     if quantity <= 0:
         raise CommerceError("invalid_quantity", "Quantity must be at least 1.", status_code=400)
 
+    target_dish_id = dish_id.strip().upper()
+    swap_out_id = replace_dish_id.strip().upper() if replace_dish_id and replace_dish_id.strip() else None
+
     dish = session.scalars(
         select(Dish)
-        .where(Dish.id == dish_id.strip().upper())
+        .where(Dish.id == target_dish_id)
         .options(joinedload(Dish.restaurant))
     ).first()
     if dish is None:
         raise CommerceError("dish_not_found", f"Dish '{dish_id}' not found.", status_code=404)
 
     restaurant = dish.restaurant
-    # Enforce ALL safety checks in backend code at add_to_cart.
+    # Enforce ALL safety checks in backend code BEFORE mutating the cart.
     ensure_restaurant_open(
         restaurant.name,
         restaurant.is_open,
@@ -264,9 +268,22 @@ def add_to_cart(
 
     cart = _get_or_create_cart(session, user.id)
     existing_items = list(cart.items)
-    existing_rest_ids = {item.dish.restaurant_id for item in existing_items}
+
+    swap_out_item = None
+    remaining_items = existing_items
+    if swap_out_id:
+        swap_out_item = next((i for i in existing_items if i.dish_id == swap_out_id), None)
+        if swap_out_item is None:
+            raise CommerceError(
+                "item_not_in_cart",
+                f"Cannot swap: dish '{replace_dish_id}' is not in your cart.",
+                status_code=404,
+            )
+        remaining_items = [i for i in existing_items if i.dish_id != swap_out_id]
+
+    existing_rest_ids = {item.dish.restaurant_id for item in remaining_items}
     if existing_rest_ids and dish.restaurant_id not in existing_rest_ids:
-        current_rest = existing_items[0].dish.restaurant.name
+        current_rest = remaining_items[0].dish.restaurant.name
         raise CommerceError(
             "mixed_restaurants",
             (
@@ -276,20 +293,20 @@ def add_to_cart(
             status_code=409,
         )
 
-    existing_item = next((i for i in existing_items if i.dish_id == dish.id), None)
+    existing_item = next((i for i in remaining_items if i.dish_id == dish.id), None)
     if existing_item is not None:
         new_qty = int(quantity) if replace_quantity else existing_item.quantity + int(quantity)
         projected_total = sum(
             int(i.dish.price) * (new_qty if i.dish_id == dish.id else int(i.quantity))
-            for i in existing_items
+            for i in remaining_items
         )
     else:
         new_qty = int(quantity)
-        projected_total = sum(int(i.dish.price) * int(i.quantity) for i in existing_items) + (
+        projected_total = sum(int(i.dish.price) * int(i.quantity) for i in remaining_items) + (
             int(dish.price) * new_qty
         )
 
-    # Check budget BEFORE mutating the cart so an over-budget update leaves the cart unchanged.
+    # Check budget BEFORE mutating the cart so an over-budget add/swap leaves the cart unchanged.
     if not confirm_over_budget:
         ensure_within_budget(
             projected_total,
@@ -297,14 +314,20 @@ def add_to_cart(
             profile_budget=user.default_budget,
         )
 
+    if swap_out_item is not None and swap_out_item.dish_id != dish.id:
+        session.delete(swap_out_item)
+
     if existing_item is not None:
         existing_item.quantity = new_qty
+        updated_items = remaining_items
+    elif swap_out_item is not None and swap_out_item.dish_id == dish.id:
+        swap_out_item.quantity = new_qty
         updated_items = existing_items
     else:
         new_item = CartItem(cart_id=cart.id, dish_id=dish.id, quantity=new_qty)
         new_item.dish = dish
         session.add(new_item)
-        updated_items = existing_items + [new_item]
+        updated_items = remaining_items + [new_item]
 
     current_time = _utc_now(now)
     cart.updated_at = current_time

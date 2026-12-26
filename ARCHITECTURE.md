@@ -71,8 +71,9 @@ Every REST endpoint, MCP tool, and search call flows through `policy.py` — saf
 - Replaced `pool_pre_ping=True` with `pool_recycle=240` to eliminate extra `SELECT 1` round trips per checkout.
 - Single `JOIN` token resolution, `joinedload` for carts/orders, `load_only` on restaurants, and cached static city centroids cut average MCP tool latency against live Neon Postgres by **42%** (`1,410.3 ms` → `812.3 ms`) and live Neon integration test time by **10.9×** (`155.7 s` → `14.3 s`).
 
-### 5. LLM Adapter & Web App
+### 5. LLM Adapter, Token Compaction & Web App
 - **`backend/app/llm.py`:** Minimal custom adapter supporting **Groq** (default: `openai/gpt-oss-120b`) and **Gemini** (`gemini-3-flash-preview`), with full multi-turn OpenAI/Gemini tool-call translation, smart rate-limit backoff from `x-ratelimit-reset-tokens` / `Retry-After`, and friendly non-JSON error messages on HTTP 429. No agent framework is used.
+- **Token compaction (`backend/app/genie.py`):** Compacts MCP tool schemas (**-86.3%**), `search_restaurants` (**-85.5%**), and `get_menu` (**-77.5%**) outputs, trims LLM chat history to the last 6 messages (assistant replies capped at 320 chars), and omits raw `confirmation_id` from LLM context (Python binds it on `"yes"`). Full payloads are still streamed to the web UI and stored in Postgres. A live Groq turn dropped from **15,238 → 1,745 input tokens** (8.7× smaller, `1.64 s`).
 - **`web/` (Next.js 15 App Router):** Responsive cream/orange/purple food-genie UI with original inline SVG logo, hero login/signup, Quick Demo User (`/api/eval/token`), editable profile modal, SSE streaming chat with safe React Markdown rendering, visible collapsible tool-call cards, cuisine-based restaurant/cart images, and confirmation banner.
 
 ## ETA & Order Lifecycle Assumptions
