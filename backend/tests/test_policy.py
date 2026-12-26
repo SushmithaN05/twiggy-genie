@@ -16,11 +16,13 @@ from app.policy import (
     ensure_no_allergens,
     ensure_restaurant_open,
     ensure_within_budget,
+    extract_request_budget,
     find_allergen_conflicts,
     is_diet_allowed,
     is_within_open_hours,
     requires_second_confirmation,
     resolve_budget,
+    user_allows_over_budget,
 )
 
 
@@ -136,6 +138,16 @@ class TestBudgetAndConfirmation:
         assert resolve_budget(300, 500) == 300
         assert resolve_budget(None, 500) == 500
         assert resolve_budget(None, None) is None
+
+    def test_extract_request_budget_and_override_phrase(self) -> None:
+        assert extract_request_budget("order something spicy under 300") == 300
+        assert extract_request_budget("dessert below ₹150 please") == 150
+        assert extract_request_budget("budget of Rs. 450") == 450
+        assert extract_request_budget("up to INR 2,500") == 2500
+        assert extract_request_budget("make it two") is None
+        assert extract_request_budget("something nice") is None
+        assert user_allows_over_budget("increase my budget to 700") is True
+        assert user_allows_over_budget("make it two") is False
 
     def test_ensure_within_budget(self) -> None:
         ensure_within_budget(300, request_budget=300, profile_budget=500)

@@ -15,7 +15,17 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.config import CONFIRMATION_TTL_MINUTES
 from app.eta import estimate_eta_minutes, get_cached_city_centroid
-from app.models import Cart, CartItem, Confirmation, Dish, Order, OrderItem, Restaurant, User
+from app.models import (
+    Cart,
+    CartItem,
+    ChatSession,
+    Confirmation,
+    Dish,
+    Order,
+    OrderItem,
+    Restaurant,
+    User,
+)
 from app.policy import (
     PolicyViolation,
     can_accept_orders,
@@ -193,6 +203,30 @@ def view_cart(
     )
 
 
+def _invalidate_pending_confirmations(session: Session, user_id: str, now: datetime) -> None:
+    """Revoke all unused DB confirmations AND clear the ChatSession preview box on cart change."""
+    session.execute(
+        update(Confirmation)
+        .where(
+            Confirmation.user_id == user_id,
+            Confirmation.used_at.is_(None),
+            Confirmation.expires_at > now,
+        )
+        .values(expires_at=now)
+    )
+    session.execute(
+        update(ChatSession)
+        .where(ChatSession.user_id == user_id)
+        .values(
+            pending_confirmation_id=None,
+            pending_total=None,
+            pending_requires_second=False,
+            yes_count=0,
+            updated_at=now,
+        )
+    )
+
+
 def add_to_cart(
     session: Session,
     user: User,
@@ -200,6 +234,8 @@ def add_to_cart(
     dish_id: str,
     quantity: int = 1,
     replace_quantity: bool = False,
+    budget: int | None = None,
+    confirm_over_budget: bool = False,
     enforce_open_hours: bool | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -242,18 +278,37 @@ def add_to_cart(
 
     existing_item = next((i for i in existing_items if i.dish_id == dish.id), None)
     if existing_item is not None:
-        existing_item.quantity = (
-            int(quantity) if replace_quantity else existing_item.quantity + int(quantity)
+        new_qty = int(quantity) if replace_quantity else existing_item.quantity + int(quantity)
+        projected_total = sum(
+            int(i.dish.price) * (new_qty if i.dish_id == dish.id else int(i.quantity))
+            for i in existing_items
         )
+    else:
+        new_qty = int(quantity)
+        projected_total = sum(int(i.dish.price) * int(i.quantity) for i in existing_items) + (
+            int(dish.price) * new_qty
+        )
+
+    # Check budget BEFORE mutating the cart so an over-budget update leaves the cart unchanged.
+    if not confirm_over_budget:
+        ensure_within_budget(
+            projected_total,
+            request_budget=budget,
+            profile_budget=user.default_budget,
+        )
+
+    if existing_item is not None:
+        existing_item.quantity = new_qty
         updated_items = existing_items
     else:
-        new_item = CartItem(cart_id=cart.id, dish_id=dish.id, quantity=int(quantity))
+        new_item = CartItem(cart_id=cart.id, dish_id=dish.id, quantity=new_qty)
         new_item.dish = dish
         session.add(new_item)
         updated_items = existing_items + [new_item]
 
     current_time = _utc_now(now)
     cart.updated_at = current_time
+    _invalidate_pending_confirmations(session, user.id, current_time)
     # Build response payload before commit so we reuse loaded ORM attributes (0 extra RTTs).
     payload = _build_cart_payload(
         session, updated_items, user, enforce_open_hours=enforce_open_hours, now=current_time
@@ -268,6 +323,8 @@ def update_cart_item(
     *,
     dish_id: str,
     quantity: int,
+    budget: int | None = None,
+    confirm_over_budget: bool = False,
     enforce_open_hours: bool | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -294,11 +351,22 @@ def update_cart_item(
             item.dish.name, user.diet, item.dish.veg_type, item.dish.jain_friendly
         )
         ensure_no_allergens(item.dish.name, item.dish.allergens, user.allergens)
+        projected_total = sum(
+            int(i.dish.price) * (int(quantity) if i.dish_id == target_id else int(i.quantity))
+            for i in existing_items
+        )
+        if not confirm_over_budget:
+            ensure_within_budget(
+                projected_total,
+                request_budget=budget,
+                profile_budget=user.default_budget,
+            )
         item.quantity = int(quantity)
         updated_items = existing_items
 
     current_time = _utc_now(now)
     cart.updated_at = current_time
+    _invalidate_pending_confirmations(session, user.id, current_time)
     payload = _build_cart_payload(
         session, updated_items, user, enforce_open_hours=enforce_open_hours, now=current_time
     )
@@ -314,7 +382,9 @@ def clear_cart(session: Session, user: User) -> dict[str, Any]:
     cart = _get_or_create_cart(session, user.id)
     if cart.items:
         session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
-    cart.updated_at = _utc_now()
+    current_time = _utc_now()
+    cart.updated_at = current_time
+    _invalidate_pending_confirmations(session, user.id, current_time)
     payload = _build_cart_payload(session, [], user)
     session.commit()
     return payload
@@ -469,14 +539,6 @@ def place_order(
                 code="confirmation_used",
                 message="This confirmation_id has already been used.",
             )
-        exp = existing.expires_at
-        if exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
-        if exp <= current_time:
-            raise PolicyViolation(
-                code="confirmation_expired",
-                message="This confirmation_id has expired. Call preview_order again.",
-            )
         if existing.allergens_hash != allergens_hash:
             raise PolicyViolation(
                 code="allergens_changed",
@@ -489,6 +551,19 @@ def place_order(
             raise PolicyViolation(
                 code="address_changed",
                 message="Your delivery address changed after preview_order. Call preview_order again.",
+            )
+        if existing.cart_hash != cart_hash:
+            raise PolicyViolation(
+                code="cart_changed",
+                message="Your cart changed after preview_order. Call preview_order again.",
+            )
+        exp = existing.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp <= current_time:
+            raise PolicyViolation(
+                code="confirmation_expired",
+                message="This confirmation_id has expired or was invalidated by a cart change. Call preview_order again.",
             )
         raise PolicyViolation(
             code="cart_changed",

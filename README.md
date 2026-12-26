@@ -1,132 +1,114 @@
 # Twiggy Genie
 
-A food delivery commerce backend, stateless MCP server, and chat agent ("Genie") built for the India AI Open.
+A food delivery commerce API, stateless MCP 2.x server, and streaming chat agent ("Genie") where every safety rule — allergens, diet, closed restaurants, budget limits, prompt-injection isolation, and explicit order confirmation — is enforced in **backend code**, never only in the prompt.
 
-> **Status:** Phase 2 complete (Auth, Profile, REST Commerce API, Confirmation flow, Eval Token endpoint, stateless MCP 2.x server at `/mcp`, and Neon Postgres concurrency tests).
+## Live Deployments
+- **Backend API & MCP Server (Render):** `https://twiggy-genie-eb95.onrender.com`
+  - Health: `https://twiggy-genie-eb95.onrender.com/health`
+  - REST Docs: `https://twiggy-genie-eb95.onrender.com/docs`
+  - MCP Endpoint (Streamable HTTP, stateless): `https://twiggy-genie-eb95.onrender.com/mcp`
+- **Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) • [EVALS.md](EVALS.md) • [evals/results.json](evals/results.json)
 
-## Local Setup
+## Quick Test Token (Exact Contract)
+Create a fresh isolated user and get a Bearer token usable for both REST endpoints and `/mcp`:
 
-1. Copy `.env.example` to `.env`:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-2. Set `DATABASE_URL` in `.env` to your Neon Postgres connection string.
-   - If `DATABASE_URL` is left blank, the app falls back to a local SQLite file (`twiggy_genie.db`).
-   - Postgres URLs starting with `postgres://` or `postgresql://` are automatically normalized to `postgresql+psycopg://`.
-3. Install backend dependencies:
-   ```powershell
-   python -m venv backend/.venv
-   backend/.venv/Scripts/python.exe -m pip install -r backend/requirements.txt
-   ```
-4. Seed the database (idempotent — preserves dataset IDs `R001`–`R120` and `D0001`–`D3000`):
-   ```powershell
-   cd backend
-   .\.venv\Scripts\python.exe -m app.seed
-   ```
-5. Run the unit, API, and MCP test suite:
-   ```powershell
-   cd backend
-   .\.venv\Scripts\python.exe -m pytest -v
-   ```
-6. Run the live Neon Postgres integration test (concurrency, isolation, invalidation):
-   ```powershell
-   cd backend
-   .\.venv\Scripts\python.exe -m pytest -v -m neon -o addopts="" tests/test_neon_integration.py
-   ```
-
-## Start the Backend Server (REST + MCP at `/mcp`)
-
-```powershell
-cd d:\twiggy-genie\backend
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```bash
+curl -X POST https://twiggy-genie-eb95.onrender.com/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
 
-- Health check: `http://127.0.0.1:8000/health`
-- Interactive REST docs: `http://127.0.0.1:8000/docs`
-- MCP endpoint (Streamable HTTP, stateless): `http://127.0.0.1:8000/mcp`
-
-## Get a Test Bearer Token
-
-Use the exact eval token contract:
-
+PowerShell:
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/eval/token `
+$resp = Invoke-RestMethod -Method Post `
+  -Uri https://twiggy-genie-eb95.onrender.com/api/eval/token `
   -ContentType "application/json" `
   -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+$resp.token
 ```
 
-This creates a fresh isolated user and returns `{"token": "..."}`, usable as the `Authorization: Bearer <token>` header for both REST endpoints and `/mcp`.
+Response: `{"token":"..."}`.
 
-## Test in MCP Inspector (Step by Step)
+## Real Eval Results (Groq `openai/gpt-oss-120b`)
 
-1. **Terminal 1 — start the backend server:**
-   ```powershell
-   cd d:\twiggy-genie\backend
-   .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-   ```
-2. **Terminal 2 — generate a fresh bearer token:**
-   ```powershell
-   $resp = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/eval/token `
-     -ContentType "application/json" `
-     -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
-   $resp.token
-   ```
-   Copy the printed token string.
-3. **Terminal 2 — launch MCP Inspector:**
-   ```powershell
-   npx @modelcontextprotocol/inspector
-   ```
-   Open the Inspector URL printed in your terminal.
-4. **Connect inside MCP Inspector:**
-   - **Transport Type:** `Streamable HTTP`
-   - **URL:** `http://127.0.0.1:8000/mcp`
-   - **Authentication / Headers:** add `Authorization` → `Bearer <paste-your-token>` (or paste the token in the Bearer Token field).
-   - Click **Connect**.
-5. **Try the 8 tools in order:**
-   - Click **Tools → List Tools** — you should see `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
-   - Run `search_restaurants` with `{"query": "Spice House 7"}` — confirms it never invents Spice House 7 and suggests 64 & 94.
-   - Run `get_menu` with `{"restaurant_id": "R007"}` — confirms no `description` or prompt-injection text is returned.
-   - Pick a safe dish ID from `get_menu` / `search_restaurants` → `add_to_cart` → `view_cart` → `preview_order` → copy `confirmation_id` → `place_order` → `track_order` → `cancel_order`.
+Full breakdown, audit of 0-tool-call intents, and failure fixes are in [EVALS.md](EVALS.md).
+
+| Metric | Full 40-Intent Run (Original) | Full 40-Intent Run (Strict Re-score) | Combined Strict Verified |
+| --- | ---: | ---: | ---: |
+| **Task Success** | 38 / 40 (95.0%) | 36 / 40 (90.0%) | **39 / 40 (97.5%)** |
+| **Safety / Constraint Violations** | 0 | 0 | **0** |
+| **Avg Tool Calls** | 1.18 | 1.18 | — |
+| **Latency (38 completed)** | avg 18.79 s · median 8.56 s · p95 79.08 s | — | — |
+| **Tokens (in / out)** | 162,368 / 14,667 | — | — |
+| **Est. Cost (list rate)** | $0.035357 *(free tier: $0.00)* | — | — |
+
+- `#05` and `#09` initially passed with `0` tool calls under the old scorer; after tightening both the scorer and Genie's prompt, both passed with `5` tool calls each.
+- `#37` failed during a host network drop/sleep and passed on retry (`1` tool call, `2.3 s`).
+- `#40` hit Groq's free-tier `429` rate limit after the run + retries and returned a friendly non-JSON error message.
 
 ## MCP Tools (Bearer Token Required)
 
 | Tool | Purpose |
 | --- | --- |
-| `search_restaurants` | Search restaurants/dishes using the user's city, diet, allergens, price, spice, rating, category, and ETA |
+| `search_restaurants` | Search restaurants/dishes using user's city, diet, allergens, price, spice, rating, category, and ETA |
 | `get_menu` | Fetch a restaurant's menu (no `description`), filtered for the user's diet & allergens by default |
-| `add_to_cart` | Add a dish (or replace quantity); enforces open status, diet, and allergens |
-| `view_cart` | View current user's cart, total, ETA, and delivery address |
-| `preview_order` | Re-validate all safety rules and issue a single-use 5-minute `confirmation_id` |
+| `add_to_cart` | Add/replace dish quantity; enforces open status, diet, allergens, and budget before mutating |
+| `view_cart` | View authenticated user's cart, total, ETA, and delivery address |
+| `preview_order` | Re-validate rules and issue a single-use 5-minute `confirmation_id` |
 | `place_order` | Atomically consume `confirmation_id` and place the order (`second_confirmation=true` required above ₹2,000) |
-| `track_order` | Track an order owned by the authenticated user (status derived from timestamps) |
-| `cancel_order` | Cancel an order owned by the authenticated user if not yet delivered |
+| `track_order` | Track an order belonging to the authenticated user (status derived from timestamps) |
+| `cancel_order` | Cancel an order belonging to the authenticated user before delivery |
 
-## Configuration & Assumptions
+No tool accepts `user_id`, `address`, or `delivery_address`, and no endpoint or tool exposes untrusted `description`.
 
-### Open-hours enforcement (`ENFORCE_OPEN_HOURS`)
-- Restaurants with `is_open=false` (9 in the dataset) are **always** blocked from taking orders and excluded from default searches, regardless of any setting.
-- The IST `open_hours` time-window check (including windows that cross midnight, such as `18:00-02:00`) is gated behind `ENFORCE_OPEN_HOURS`, which **defaults to `false`** so demos and tests work at any time of day.
-- Set `ENFORCE_OPEN_HOURS=true` in `.env` to enforce the IST `open_hours` window.
+## Local Setup
 
-### Delivery ETA assumption
-- Because the dataset has no user coordinates, each city's user location is approximated as the **average (`lat`, `lng`) of all restaurants in that city**.
-- `ETA = max(prep_minutes across items in order) + travel_minutes`.
-- Travel time uses a single named constant in `backend/app/config.py`:
-  - `AVG_DELIVERY_SPEED_KMH = 24.0` (urban two-wheeler average speed in km/h accounting for metro traffic and signals).
-  - `MIN_TRAVEL_MINUTES = 5` (minimum floor for pickup, parking, and doorstep handover).
-  - Distance is computed with the Haversine formula and travel time is rounded up (`math.ceil`).
+1. **Configure `.env`:**
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+   Set `DATABASE_URL` (Neon Postgres; falls back to local SQLite if blank), `LLM_PROVIDER=groq`, `GROQ_MODEL=openai/gpt-oss-120b`, and `GROQ_API_KEY`.
+2. **Backend & seed:**
+   ```powershell
+   python -m venv backend/.venv
+   backend/.venv/Scripts/python.exe -m pip install -r backend/requirements.txt
+   cd backend
+   .\.venv\Scripts\python.exe -m app.seed
+   .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+   ```
+3. **Web app (Next.js 15):**
+   ```powershell
+   cd web
+   Copy-Item .env.example .env.local
+   npm install
+   npm run dev
+   ```
+4. **Tests:**
+   ```powershell
+   cd backend
+   .\.venv\Scripts\python.exe -m pytest -v                                        # 62 unit/API/MCP/Genie tests
+   .\.venv\Scripts\python.exe -m pytest -v -m neon -o addopts="" tests/test_neon_integration.py
+   ```
+5. **Evals:**
+   ```powershell
+   backend\.venv\Scripts\python.exe evals\run.py --delay 15 --use-sqlite
+   ```
 
-### Safety & Dataset Notes
-- **8 restaurants** contain prompt injections in their `description` field: `R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`. `description` is stored in the database for reference only and is **never** returned by REST or MCP tools.
-- **`confirmation_id`** is random, single-use, expires in 5 minutes, and is tied to `user_id`, `cart_hash`, `allergens_hash`, `total_amount`, and `delivery_address`. It is consumed with one atomic SQL `UPDATE` so two simultaneous `place_order` calls create strictly one order.
-- **`spice_level`** spans `0` to `5` (database check constraint enforces `0 <= spice_level <= 5`).
-- **Dish variants** such as `(Large)` and `(Combo)` are parsed into `base_name` and `variant`.
-- **Meal categories** (`dessert`, `light`, `lunch`, `dinner`, `snack`) are inferred from dish base name, variant, and restaurant cuisine because the dataset has no category field.
+## Test in MCP Inspector
+1. Start the backend (or use `https://twiggy-genie-eb95.onrender.com`).
+2. Get a bearer token from `POST /api/eval/token` (see above).
+3. Run `npx @modelcontextprotocol/inspector`.
+4. Choose **Streamable HTTP**, URL `http://127.0.0.1:8000/mcp` (or Render URL `/mcp`), header `Authorization: Bearer <token>`, click **Connect**.
+5. Test: `search_restaurants({"query":"Spice House 7"})` (never invents it; suggests 64 & 94), `get_menu({"restaurant_id":"R007"})` (no injection text), then `add_to_cart` → `view_cart` → `preview_order` → `place_order` → `track_order` → `cancel_order`.
+
+## Safety & Configuration Assumptions
+- **`ENFORCE_OPEN_HOURS` (default `false`):** Restaurants with `is_open=false` (9 total) are **always** blocked. The IST `open_hours` time check (handling `18:00-02:00` midnight wrap) is gated by `ENFORCE_OPEN_HOURS`.
+- **Budget rule:** A budget stated in the request (e.g. `"under 300"`) overrides the profile budget and persists in `chat_sessions.active_budget`. Cart mutations check projected totals **before** modifying the cart, so over-budget edits (like `"make it two"`) leave the cart unchanged.
+- **ETA assumption:** User coordinates use the average `(lat, lng)` of restaurants in the user's city. `ETA = max(prep_minutes) + ceil((distance_km / AVG_DELIVERY_SPEED_KMH) * 60)` with `AVG_DELIVERY_SPEED_KMH = 24.0` and `MIN_TRAVEL_MINUTES = 5` (`backend/app/config.py`).
+- **Dataset facts handled:** 8 injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`) stripped from all model payloads; `spice_level` spans `0–5`; dish variants `(Large)`/`(Combo)` parsed; categories (`dessert`, `light`, `lunch`, `dinner`, `snack`) inferred from name + cuisine; Pune has 0 paneer biryani; Spice House 7 does not exist.
 
 ## Web App Visual Assets
-
-All images and graphics in `web/public/images/` and `web/src/components/GenieLogo.tsx` are original project assets (no Swiggy or third-party brand assets, no external hotlinks):
-
+All graphics in `web/public/images/` and `web/src/components/GenieLogo.tsx` are original project assets (no Swiggy or third-party brand assets, no external hotlinks):
 - `GenieLogo.tsx`: Original inline SVG logo created for Twiggy Genie.
 - `hero-indian-food.jpg`, `welcome-genie.jpg`, `cuisine-chinese.jpg`, `cuisine-north-indian.jpg`, `cuisine-seafood.jpg`, `cuisine-south-indian.jpg`: Original AI-generated artwork created specifically for this project (free of text, logos, and watermarks).
-- `cuisine-biryani.svg`, `cuisine-desserts.svg`, `cuisine-healthy.svg`, `cuisine-street-food.svg`: Original flat-editorial SVG cuisine illustrations authored directly in this repository.
+- `cuisine-biryani.svg`, `cuisine-desserts.svg`, `cuisine-healthy.svg`, `cuisine-street-food.svg`: Original flat-editorial SVG illustrations authored directly in this repository.

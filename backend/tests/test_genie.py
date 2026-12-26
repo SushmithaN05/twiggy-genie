@@ -284,3 +284,90 @@ def test_rate_limit_shows_short_friendly_message_never_raw_json(genie_env) -> No
     assert err["message"] == FRIENDLY_RATE_LIMIT_MSG
     assert "{" not in err["message"]
     assert "429" not in err["message"]
+
+
+def test_request_budget_overrides_profile_and_make_it_two_leaves_cart_unchanged(genie_env) -> None:
+    """Confirm all 3 budget & invalidation rules end-to-end in code:
+    1. A budget stated in the request ('under 300') overrides the profile budget (₹1,000).
+    2. 'make it two' when 2x exceeds the budget is blocked AND leaves the cart unchanged (qty=1).
+    3. Changing the cart invalidates BOTH the old confirmation_id and the preview box state.
+    """
+    client, app, factory = genie_env
+    dish = _pick_veg_dish(factory, min_price=200, max_price=295)
+    tok = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    # Turn 1: User says "under 300" (overrides profile budget of ₹1,000).
+    # Dish costs 200-295, so 1 fits (<=300), and preview succeeds.
+    app.state.llm_override = ScriptedLLM(
+        [
+            LLMResponse(text="", tool_calls=[ToolCall("add_to_cart", {"dish_id": dish.id, "quantity": 1})]),
+            LLMResponse(text="", tool_calls=[ToolCall("preview_order", {})]),
+            LLMResponse(text="Preview ready under ₹300."),
+        ]
+    )
+    r1 = client.post(
+        "/api/chat/stream",
+        headers=headers,
+        json={"message": "order something spicy under 300"},
+    )
+    ev1 = _parse_sse(r1.text)
+    cs1 = next(e for e in ev1 if e["type"] == "confirm_state")
+    old_cid = cs1["pending_confirmation_id"]
+    assert old_cid is not None
+    assert cs1["pending_total"] == dish.price
+
+    # Also verify a dish over the stated ₹300 (even if below ₹1,000 profile budget) is rejected at add_to_cart.
+    expensive = _pick_veg_dish(factory, min_price=305, max_price=400)
+    # Turn 2: "make it two" -> 2 * dish.price is 400..590, which exceeds the active ₹300 request budget!
+    # Even though profile budget is ₹1,000, backend MUST block it AND keep qty=1.
+    app.state.llm_override = ScriptedLLM(
+        [
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        "add_to_cart",
+                        {"dish_id": dish.id, "quantity": 2, "replace_quantity": True},
+                    )
+                ],
+            ),
+            LLMResponse(text="Two would exceed your ₹300 budget, so I kept 1 in your cart."),
+        ]
+    )
+    r2 = client.post("/api/chat/stream", headers=headers, json={"message": "make it two"})
+    ev2 = _parse_sse(r2.text)
+    add2 = next(e for e in ev2 if e["type"] == "tool_result" and e["name"] == "add_to_cart")
+    assert add2["is_error"] is True
+    assert "budget_exceeded" in str(add2["result"])
+
+    cart_after = client.get("/api/cart", headers=headers).json()
+    assert len(cart_after["items"]) == 1
+    assert cart_after["items"][0]["dish_id"] == dish.id
+    assert cart_after["items"][0]["quantity"] == 1
+    assert cart_after["total_amount"] == dish.price
+
+    # Confirm the active request budget also blocks adding an item priced 305-400 (< profile ₹1,000).
+    assert expensive.price > 300 and expensive.price < 1000
+    r_exp = client.post(
+        "/api/cart/items",
+        headers=headers,
+        json={"dish_id": expensive.id, "quantity": 1, "budget": 300},
+    )
+    assert r_exp.status_code == 400
+    assert r_exp.json()["error"] == "budget_exceeded"
+
+    # Turn 3: Direct REST cart edit (e.g. Clear/Remove) invalidates BOTH confirmation_id and preview box state.
+    del_resp = client.delete(f"/api/cart/items/{dish.id}", headers=headers)
+    assert del_resp.status_code == 200
+    hist_after = client.get("/api/chat/history", headers=headers).json()
+    assert hist_after["confirm_state"]["pending_confirmation_id"] is None
+
+    # Re-adding the same dish and trying to reuse old_cid must still fail (revoked on cart change).
+    client.post("/api/cart/items", headers=headers, json={"dish_id": dish.id, "quantity": 1})
+    reuse = client.post("/api/orders", headers=headers, json={"confirmation_id": old_cid})
+    assert reuse.status_code == 409
+    assert reuse.json()["error"] == "confirmation_expired"

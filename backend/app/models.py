@@ -262,6 +262,7 @@ class ChatSession(Base):
     pending_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pending_requires_second: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     yes_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    active_budget: Mapped[int | None] = mapped_column(Integer, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
     )

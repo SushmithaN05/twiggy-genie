@@ -358,6 +358,8 @@ def create_app(
                 dish_id=body.dish_id,
                 quantity=body.quantity,
                 replace_quantity=body.replace_quantity,
+                budget=body.budget,
+                confirm_over_budget=body.confirm_over_budget,
             )
         )
 
@@ -368,7 +370,16 @@ def create_app(
         user: User = Depends(get_current_user),
         session: Session = Depends(get_db),
     ) -> CartOut:
-        return CartOut(**update_cart_item(session, user, dish_id=dish_id, quantity=body.quantity))
+        return CartOut(
+            **update_cart_item(
+                session,
+                user,
+                dish_id=dish_id,
+                quantity=body.quantity,
+                budget=body.budget,
+                confirm_over_budget=body.confirm_over_budget,
+            )
+        )
 
     @app.delete("/api/cart/items/{dish_id}", response_model=CartOut)
     def api_remove_cart_item(

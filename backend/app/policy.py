@@ -57,6 +57,34 @@ _ALLERGEN_ALIASES = {
 }
 
 _OPEN_HOURS_RE = re.compile(r"^\s*(\d{2}):(\d{2})\s*-\s*(\d{2}):(\d{2})\s*$")
+_BUDGET_PATTERNS = (
+    re.compile(
+        r"(?:under|below|within|max(?:imum)?|up\s*to|less\s*than|at\s*most|budget(?:\s+of|\s*:)?)\s*(?:₹|rs\.?|inr)?\s*(\d{2,6})",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:₹|rs\.?|inr)\s*(\d{2,6})\s*(?:max|budget|limit|or\s*less)", re.IGNORECASE),
+)
+_OVER_BUDGET_ACK_RE = re.compile(
+    r"(?:ignore|increase|raise|remove|over|exceed|stretch|bump)\s+(?:my\s+|the\s+)?budget",
+    re.IGNORECASE,
+)
+
+
+def extract_request_budget(text: str) -> int | None:
+    """Extract an explicit rupee budget from a user message, e.g. 'under 300' -> 300."""
+    cleaned = (text or "").replace(",", "")
+    for pat in _BUDGET_PATTERNS:
+        match = pat.search(cleaned)
+        if match:
+            val = int(match.group(1))
+            if val > 0:
+                return val
+    return None
+
+
+def user_allows_over_budget(text: str) -> bool:
+    """True only if the user explicitly asks to raise/ignore their budget."""
+    return bool(_OVER_BUDGET_ACK_RE.search(text or ""))
 
 
 class PolicyViolation(ValueError):

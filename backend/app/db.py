@@ -70,16 +70,30 @@ def ensure_schema_migrations(engine: Engine) -> None:
                     "ADD COLUMN IF NOT EXISTS allergens_hash VARCHAR(64) NOT NULL DEFAULT ''"
                 )
             )
+            conn.execute(
+                text(
+                    "ALTER TABLE chat_sessions "
+                    "ADD COLUMN IF NOT EXISTS active_budget INTEGER"
+                )
+            )
     elif engine.dialect.name == "sqlite":
         with engine.begin() as conn:
-            cols = {
+            conf_cols = {
                 row[1]
                 for row in conn.execute(text("PRAGMA table_info(confirmations)")).all()
             }
-            if cols and "allergens_hash" not in cols:
+            if conf_cols and "allergens_hash" not in conf_cols:
                 conn.execute(
                     text(
                         "ALTER TABLE confirmations "
                         "ADD COLUMN allergens_hash VARCHAR(64) NOT NULL DEFAULT ''"
                     )
+                )
+            chat_cols = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(chat_sessions)")).all()
+            }
+            if chat_cols and "active_budget" not in chat_cols:
+                conn.execute(
+                    text("ALTER TABLE chat_sessions ADD COLUMN active_budget INTEGER")
                 )

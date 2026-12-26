@@ -250,14 +250,18 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
         name="add_to_cart",
         description=(
             "Add a dish (by exact dish_id, e.g. D0001) to the authenticated user's cart. "
-            "Strictly blocks closed restaurants, diet violations, and user allergens. "
-            "Set replace_quantity=True to overwrite the existing quantity (e.g. 'make it two')."
+            "Strictly blocks closed restaurants, diet violations, user allergens, and over-budget "
+            "cart totals (leaving the cart unchanged if blocked). "
+            "Set replace_quantity=True to overwrite the existing quantity (e.g. 'make it two'). "
+            "Pass budget to enforce a request-stated budget instead of the profile budget."
         ),
     )
     def add_to_cart(
         dish_id: str,
         quantity: int = 1,
         replace_quantity: bool = False,
+        budget: int | None = None,
+        confirm_over_budget: bool = False,
     ) -> CartOut:
         with session_factory() as session:
             try:
@@ -268,6 +272,8 @@ def create_mcp_server(session_factory: SessionFactory) -> MCPServer:
                     dish_id=dish_id,
                     quantity=quantity,
                     replace_quantity=replace_quantity,
+                    budget=budget,
+                    confirm_over_budget=confirm_over_budget,
                 )
                 return CartOut(**payload)
             except (PolicyViolation, CommerceError) as exc:

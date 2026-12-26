@@ -339,14 +339,27 @@ class TestCommerceSafetyAndIsolation:
             "/api/eval/token",
             json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 200},
         ).json()["token"]
-        client.post(
+        # Blocked right at add_to_cart (cart stays empty)
+        blocked_add = client.post(
             "/api/cart/items",
             headers=_auth_header(tok),
             json={"dish_id": dish.id, "quantity": 1},
         )
-        blocked = client.post("/api/orders/preview", headers=_auth_header(tok), json={})
-        assert blocked.status_code == 400
-        assert blocked.json()["error"] == "budget_exceeded"
+        assert blocked_add.status_code == 400
+        assert blocked_add.json()["error"] == "budget_exceeded"
+        assert client.get("/api/cart", headers=_auth_header(tok)).json()["items"] == []
+
+        # Even if added with explicit confirm_over_budget=True, preview_order still enforces budget
+        # unless confirm_over_budget=True is passed there too.
+        added = client.post(
+            "/api/cart/items",
+            headers=_auth_header(tok),
+            json={"dish_id": dish.id, "quantity": 1, "confirm_over_budget": True},
+        )
+        assert added.status_code == 200
+        blocked_preview = client.post("/api/orders/preview", headers=_auth_header(tok), json={})
+        assert blocked_preview.status_code == 400
+        assert blocked_preview.json()["error"] == "budget_exceeded"
 
     def test_user_cannot_see_or_change_another_users_cart_or_orders(self, env) -> None:
         client, factory = env

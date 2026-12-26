@@ -116,10 +116,14 @@ class AddToCartRequest(BaseModel):
     dish_id: str
     quantity: int = Field(default=1, ge=1)
     replace_quantity: bool = False
+    budget: int | None = Field(default=None, ge=0)
+    confirm_over_budget: bool = False
 
 
 class UpdateCartItemRequest(BaseModel):
     quantity: int = Field(ge=0)
+    budget: int | None = Field(default=None, ge=0)
+    confirm_over_budget: bool = False
 
 
 class CartItemOut(BaseModel):
