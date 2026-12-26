@@ -3,6 +3,7 @@
 A food delivery commerce API, stateless MCP 2.x server, and streaming chat agent ("Genie") where every safety rule — allergens, diet, closed restaurants, budget limits, prompt-injection isolation, and explicit order confirmation — is enforced in **backend code**, never only in the prompt.
 
 ## Live Deployments
+- **Website (Vercel):** https://twiggy-genie-pi-brown.vercel.app/
 - **Backend API & MCP Server (Render):** `https://twiggy-genie-eb95.onrender.com`
   - Health: `https://twiggy-genie-eb95.onrender.com/health`
   - REST Docs: `https://twiggy-genie-eb95.onrender.com/docs`
@@ -31,6 +32,7 @@ Response: `{"token":"..."}`.
 
 ## Real Eval Results (Groq `openai/gpt-oss-120b`)
 
+> These results were measured before the latest fixes (preview, spicy search, chat memory and budget display) and have not been re-run.
 Full breakdown, audit of 0-tool-call intents, and failure fixes are in [EVALS.md](EVALS.md).
 
 | Metric | Full 40-Intent Run (Original) | Full 40-Intent Run (Strict Re-score) | Combined Strict Verified |
@@ -86,7 +88,7 @@ No tool accepts `user_id`, `address`, or `delivery_address`, and no endpoint or 
 4. **Tests:**
    ```powershell
    cd backend
-   .\.venv\Scripts\python.exe -m pytest -v                                        # 62 unit/API/MCP/Genie tests
+   .\.venv\Scripts\python.exe -m pytest -v                                        # 72 unit/API/MCP/Genie tests
    .\.venv\Scripts\python.exe -m pytest -v -m neon -o addopts="" tests/test_neon_integration.py
    ```
 5. **Evals:**
