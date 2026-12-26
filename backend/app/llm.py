@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,8 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+
+logger = logging.getLogger("uvicorn.error")
 
 FRIENDLY_RATE_LIMIT_MSG = (
     "Genie is temporarily busy right now (rate limit reached). "
@@ -496,6 +499,11 @@ class LLMAdapter:
                     await asyncio.sleep(2.0 * (2 ** attempt))
                     continue
                 if resp.status_code >= 400:
+                    # Log Groq's reason (never the request headers or API key).
+                    logger.warning("Groq HTTP %s: %s", resp.status_code, resp.text[:800])
+                    # A badly formed tool call is often fine on a second try.
+                    if "tool_use_failed" in resp.text and attempt < self.max_retries:
+                        continue
                     raise LLMError(
                         f"Groq HTTP {resp.status_code}",
                         status_code=resp.status_code,
