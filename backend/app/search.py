@@ -152,7 +152,17 @@ def search_restaurants(
     restaurants = session.scalars(stmt).all()
     centroids = get_cached_city_centroids(session, (r.city for r in restaurants)) if restaurants else {}
 
+    # "spicy" describes heat, it is not a dish name: turn it into a spice filter.
     q_lower = query.strip().lower() if query else None
+    wants_spicy = (category or "").strip().lower() == "spicy"
+    if wants_spicy:
+        category = None
+    if q_lower and re.search(r"\bspicy\b", q_lower):
+        wants_spicy = True
+        q_lower = re.sub(r"\b(spicy|something|food|dish(es)?|items?)\b", " ", q_lower)
+        q_lower = " ".join(q_lower.split()) or None
+    if wants_spicy and min_spice is None:
+        min_spice = 3
     results: list[dict[str, Any]] = []
     has_dish_filter = any(
         x is not None for x in (diet, max_price, min_spice, max_spice, category)
