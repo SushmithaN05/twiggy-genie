@@ -18,6 +18,7 @@ from app.genie import (
     is_explicit_yes,
 )
 from app.llm import (
+    LLMError,
     FRIENDLY_RATE_LIMIT_MSG,
     LLMResponse,
     LLMUsage,
@@ -528,3 +529,56 @@ def test_llm_token_compaction_preserves_safety_and_omits_confirmation_secret() -
     assert "replace_dish_id" in props
     assert "budget" not in props
     assert len(compacted_tools[0]["description"]) < 120
+
+
+def test_preview_then_yes_needs_no_llm(genie_env) -> None:
+    client, app, factory = genie_env
+    dish = _pick_veg_dish(factory, max_price=400)
+    tok = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    app.state.llm_override = ScriptedLLM(
+        [LLMResponse(text="", tool_calls=[ToolCall("add_to_cart", {"dish_id": dish.id, "quantity": 1})])]
+    )
+    client.post("/api/chat/stream", headers=headers, json={"message": "add it"})
+
+    llm = ScriptedLLM([])
+    app.state.llm_override = llm
+    r = client.post("/api/chat/stream", headers=headers, json={"message": "preview my order"})
+    assert dish.name in _parse_sse(r.text)[-1]["reply"]
+    client.post("/api/chat/stream", headers=headers, json={"message": "yes"})
+
+    assert llm.calls == 0
+    with factory() as s:
+        assert s.scalar(select(func.count(Order.id))) == 1
+
+
+def test_ai_failure_after_cart_change_still_replies_and_keeps_history(genie_env) -> None:
+    client, app, factory = genie_env
+    dish = _pick_veg_dish(factory, max_price=300)
+    tok = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    class FailsSecondCall:
+        calls = 0
+
+        async def generate(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(text="", tool_calls=[ToolCall("add_to_cart", {"dish_id": dish.id, "quantity": 1})])
+            raise LLMError("boom")
+
+    app.state.llm_override = FailsSecondCall()
+    r = client.post("/api/chat/stream", headers=headers, json={"message": "add it under 300"})
+    events = _parse_sse(r.text)
+
+    assert not [e for e in events if e["type"] == "error"]
+    assert dish.name in events[-1]["reply"]
+    assert client.get("/api/cart", headers=headers).json()["effective_budget"] == 300
+    assert len(client.get("/api/chat/history", headers=headers).json()["messages"]) == 2

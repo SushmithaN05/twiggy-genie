@@ -118,6 +118,14 @@ def _validate_cart_items(
     return restaurant
 
 
+def _display_budget(session: Session, user: User) -> int:
+    """Budget shown in the cart panel: the one stated in chat, else the profile's."""
+    cs = session.get(ChatSession, user.id)
+    if cs is not None and cs.active_budget is not None:
+        return int(cs.active_budget)
+    return int(user.default_budget)
+
+
 def _build_cart_payload(
     session: Session,
     items: list[CartItem],
@@ -134,7 +142,7 @@ def _build_cart_payload(
             "total_amount": 0,
             "eta_minutes": None,
             "delivery_address": user.address,
-            "effective_budget": int(user.default_budget),
+            "effective_budget": _display_budget(session, user),
             "requires_second_confirm": False,
         }
 
@@ -185,7 +193,7 @@ def _build_cart_payload(
         "total_amount": total_amount,
         "eta_minutes": eta_minutes,
         "delivery_address": user.address,
-        "effective_budget": int(user.default_budget),
+        "effective_budget": _display_budget(session, user),
         "requires_second_confirm": requires_second_confirmation(total_amount),
     }
 

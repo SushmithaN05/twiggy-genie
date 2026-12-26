@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 from sqlalchemy.orm import Session
 
-from app.llm import LLMAdapter, LLMUsage
+from app.llm import LLMAdapter, LLMError, LLMUsage
 from app.models import ChatSession, User
 from app.policy import extract_request_budget, resolve_budget, user_allows_over_budget
 
@@ -52,6 +52,48 @@ def is_explicit_yes(message: str) -> bool:
     if any(word in cleaned.lower() for word in ("but ", "change", "swap", "make it", "instead", "add ", "remove")):
         return False
     return bool(_YES_PATTERNS.match(cleaned))
+
+
+_PREVIEW_REQUEST = re.compile(
+    r"^\s*(?:please\s+)?(?:preview(?:\s+(?:my|the))?(?:\s+(?:order|cart))?|checkout|check\s+out)"
+    r"(?:\s+please)?\s*[!.]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _preview_reply(result: dict[str, Any], is_error: bool) -> str:
+    """Reply text built from the real tool result, never from the model's memory."""
+    if is_error:
+        return f"I couldn't preview the order: {result.get('error') or 'please try again.'}"
+    rest = result.get("restaurant") or {}
+    items = ", ".join(
+        f"{i.get('quantity', 1)}× {i.get('name', 'item')}" for i in (result.get("items") or [])
+    )
+    second = " You will be asked to confirm twice." if result.get("requires_second_confirm") else ""
+    return (
+        "**Order preview**\n\n"
+        f"- **Restaurant:** {rest.get('name')}\n"
+        f"- **Items:** {items}\n"
+        f"- **Total:** ₹{result.get('total_amount')}\n"
+        f"- **ETA:** {result.get('eta_minutes')} minutes\n"
+        f"- **Delivery Address:** {result.get('delivery_address')}\n\n"
+        f"Reply **yes** to place the order.{second}"
+    )
+
+
+def _split_numbered_list(text: str) -> str:
+    """Put each numbered choice on its own line when the model runs them together."""
+    return re.sub(r"(?<=\S)\s+(?=\d{1,2}\.\s+\*\*)", "\n", text)
+
+
+def _cart_reply(cart: dict[str, Any]) -> str:
+    items = ", ".join(
+        f"{i.get('quantity', 1)}× {i.get('name', 'item')}" for i in (cart.get("items") or [])
+    )
+    return (
+        f"Your cart is updated: {items}. Total ₹{cart.get('total_amount')}. "
+        "Say **preview my order** when you're ready."
+    )
 
 
 def _utc_now() -> datetime:
@@ -560,17 +602,50 @@ async def run_genie_turn_stream(
                 f"I couldn't place that order: {err_msg}\n\n"
                 "Let me know if you'd like me to prepare a fresh order preview."
             )
+    elif _PREVIEW_REQUEST.match(user_message):
+        args: dict[str, Any] = {"budget": effective_budget}
+        if allow_over_budget:
+            args["confirm_over_budget"] = True
+        yield {"type": "tool_call", "name": "preview_order", "arguments": args}
+        t_tool = time.perf_counter()
+        tool_result, is_error = await mcp_client.call_tool("preview_order", args)
+        entry = {
+            "name": "preview_order",
+            "arguments": args,
+            "result": tool_result,
+            "is_error": is_error,
+            "blocked_by_gate": False,
+            "latency_ms": round((time.perf_counter() - t_tool) * 1000.0, 1),
+        }
+        tool_log.append(entry)
+        yield {"type": "tool_result", **entry}
+        pending_cid = None if is_error else tool_result.get("confirmation_id")
+        pending_total = None if is_error else tool_result.get("total_amount")
+        pending_req_second = not is_error and bool(tool_result.get("requires_second_confirm"))
+        yes_count = 0
+        final_reply = _preview_reply(tool_result, is_error)
     else:
         for _round in range(max_rounds):
-            resp = await adapter.generate(
-                system_prompt=system_prompt,
-                contents=contents,
-                tools=tools,
-            )
+            try:
+                resp = await adapter.generate(
+                    system_prompt=system_prompt,
+                    contents=contents,
+                    tools=tools,
+                )
+            except LLMError:
+                # The cart may already have changed: report it and keep it in chat history.
+                if latest_cart is None or not latest_cart.get("items"):
+                    raise
+                final_reply = _cart_reply(latest_cart)
+                break
             total_usage.add(resp.usage)
 
             if not resp.tool_calls:
-                final_reply = resp.text or "Done! Let me know what you'd like to do next."
+                final_reply = _split_numbered_list(resp.text or "") or (
+                    _cart_reply(latest_cart)
+                    if latest_cart and latest_cart.get("items")
+                    else "Done! Let me know what you'd like to do next."
+                )
                 break
 
             # Append model turn preserving tool call IDs (Groq) and thought signatures (Gemini).
@@ -681,6 +756,9 @@ async def run_genie_turn_stream(
         cart_res, cart_err = await mcp_client.call_tool("view_cart", {})
         if not cart_err:
             latest_cart = cart_res
+
+    if latest_cart is not None and not had_place_order_success:
+        latest_cart = {**latest_cart, "effective_budget": effective_budget}
 
     # Persist conversation & confirmation gate state.
     with session_factory() as db:
