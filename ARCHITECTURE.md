@@ -76,6 +76,32 @@ Every REST endpoint, MCP tool, and search call flows through `policy.py` — saf
 - **Token compaction (`backend/app/genie.py`):** Compacts MCP tool schemas (**-86.3%**), `search_restaurants` (**-85.5%**), and `get_menu` (**-77.5%**) outputs, trims LLM chat history to the last 6 messages (assistant replies capped at 320 chars), and omits raw `confirmation_id` from LLM context (Python binds it on `"yes"`). Full payloads are still streamed to the web UI and stored in Postgres. A live Groq turn dropped from **15,238 → 1,745 input tokens** (8.7× smaller, `1.64 s`).
 - **`web/` (Next.js 15 App Router):** Responsive cream/orange/purple food-genie UI with original inline SVG logo, hero login/signup, Quick Demo User (`/api/eval/token`), editable profile modal, SSE streaming chat with safe React Markdown rendering, visible collapsible tool-call cards, cuisine-based restaurant/cart images, and confirmation banner.
 
+## Data Model
+
+| Table | Holds | Links and rules |
+| --- | --- | --- |
+| `users` | email, password hash, address, city, diet, allergens, default budget | email is unique |
+| `auth_tokens` | token hash, expiry | belongs to a user |
+| `restaurants` | city, cuisine, location, rating, hours, open flag | keeps dataset ids |
+| `dishes` | price, veg type, Jain flag, spice, allergens, prep time | belongs to a restaurant |
+| `carts`, `cart_items` | dishes and quantities | one cart per user |
+| `confirmations` | cart hash, total, address, expiry, used time | belongs to a user, single use |
+| `orders`, `order_items` | total, ETA, status, price at order time | belongs to a user and a restaurant |
+| `chat_sessions` | messages, pending confirmation, stated budget | one per user |
+
+## Trade-offs
+
+| Choice | Benefit | Cost |
+| --- | --- | --- |
+| Safety rules in code, not the prompt | The model cannot skip them | New rules need code and tests |
+| Own agent loop, no framework | Full control of the confirmation gate | More code to maintain |
+| Stateless MCP | Simple to deploy and restart | State must be read from the database |
+| Genie calls the same MCP tools | One path to test | Extra protocol overhead |
+| Shorter tool results and history for the LLM | Fits free-tier token limits | The model has less context |
+| "Preview" and "yes" handled without the LLM | Reliable and uses no tokens | Only recognises set phrases |
+| Order status derived from timestamps | No background worker | Demo timings, not real delivery events |
+| Free hosting and LLM tiers | No cost | Slow wake-up and rate limits |
+
 ## ETA & Order Lifecycle Assumptions
 - **City centroid:** Because the dataset has no user coordinates, user location is the average `(lat, lng)` of all restaurants in that city (cached per DB URL; invalidated on re-seed).
 - **Travel speed:** Single named constant `AVG_DELIVERY_SPEED_KMH = 24.0` in `backend/app/config.py`, `MIN_TRAVEL_MINUTES = 5`, Haversine distance rounded up (`math.ceil`).

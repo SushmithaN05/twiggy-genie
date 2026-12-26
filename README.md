@@ -10,6 +10,38 @@ A food delivery commerce API, stateless MCP 2.x server, and streaming chat agent
   - MCP Endpoint (Streamable HTTP, stateless): `https://twiggy-genie-eb95.onrender.com/mcp`
 - **Docs:** [ARCHITECTURE.md](ARCHITECTURE.md) • [EVALS.md](EVALS.md) • [evals/results.json](evals/results.json)
 
+## Test Logins
+Demo account on the live website (demo data only):
+
+- **Email:** `demo@twiggygenie.com`
+- **Password:** `GenieDemo2026`
+
+Or click **Quick Demo User** (veg, peanut allergy, Bengaluru, ₹500), or use the test token endpoint below.
+
+## Feature Status
+
+| Feature | Status |
+| --- | --- |
+| Sign up, log in, profile | Built |
+| Search, menu, cart, order lifecycle | Built |
+| 8 MCP tools and test token endpoint | Built |
+| Genie streaming chat, visible tool calls, live cart | Built |
+| Allergen, diet, budget and confirmation checks in code | Built |
+| Hinglish and voice | Not built |
+| Live tracking pushed into chat | Not built |
+| "My usual" reorder | Not built |
+
+Known limits: the free LLM tier can return "Genie is busy", and the free Render server can take about a minute to wake up.
+
+## AI Usage Log
+
+| Tool | Used for |
+| --- | --- |
+| Antigravity (AI coding agent) | Built most of the backend, web app, tests, evals and documents from my written build instructions |
+| Claude | Deployment guidance; later fixes for spicy search, chat memory, Groq error logging, order preview, cart budget display and list layout; drafting these sections |
+
+I directed the work, set up the deployments and tested the live site.
+
 ## Quick Test Token (Exact Contract)
 Create a fresh isolated user and get a Bearer token usable for both REST endpoints and `/mcp`:
 
@@ -33,6 +65,7 @@ Response: `{"token":"..."}`.
 ## Real Eval Results (Groq `openai/gpt-oss-120b`)
 
 > These results were measured before the latest fixes (preview, spicy search, chat memory and budget display) and have not been re-run.
+
 Full breakdown, audit of 0-tool-call intents, and failure fixes are in [EVALS.md](EVALS.md).
 
 | Metric | Full 40-Intent Run (Original) | Full 40-Intent Run (Strict Re-score) | Combined Strict Verified |
